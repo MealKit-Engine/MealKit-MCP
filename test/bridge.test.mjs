@@ -39,6 +39,10 @@ test('POST sends form body', async () => {
   await handle({ id: 3, method: 'tools/call', params: { name: 'mealkit_capture', arguments: { name: 'x1' } } });
   assert.ok(seen.some((s) => s === 'POST /tok/agent/capture name=x1'));
 });
+test('tuning_set posts a form', async () => {
+  await handle({ id: 4, method: 'tools/call', params: { name: 'mealkit_tuning_set', arguments: { path: 'move.speed', value: '9' } } });
+  assert.ok(seen.some((s) => s === 'POST /tok/agent/tuning/set path=move.speed&value=9'));
+});
 test('no editor is a tool error', async () => {
   server.close();
   mkdirSync(join(dir, 'empty'));

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // MealKit MCP bridge: a stdio MCP server (JSON-RPC 2.0, newline-delimited) that forwards tool calls to the running editor's live
-// service agent/ (docs/DECISIONS.md 2026-12-10). Read + run only. No dependencies (Node 18+).
+// service agent/ (docs/DECISIONS.md 2026-12-10). Reads, runs and sets tuning in memory (never saves). No dependencies (Node 18+).
 // Project folder: --project <dir> or MEALKIT_PROJECT. The editor writes <project>/build/live/editor-<pid>.json while it runs.
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -48,7 +48,10 @@ export const tools = [
     { type: str('only this object kind'), limit: int('max objects (default 500)') }),
   tool('mealkit_world_state', 'WorldState fields of the running game as path -> text. Optional path narrows to one field or subtree (e.g. players[0].health). Only while playing.', 'GET', 'world',
     { path: str('field path, e.g. match.timer') }),
-  tool('mealkit_tuning', 'Tuning (game.tuning) values as path -> text. Read only.', 'GET', 'tuning', { path: str('field path') }),
+  tool('mealkit_tuning', 'Tuning values as path -> text (game.tuning, or view.tuning with file=view).', 'GET', 'tuning', { path: str('field path'), file: str('"game" (default) or "view"') }),
+  tool('mealkit_tuning_set', 'Set one tuning value in the editor (in memory: marked as changed, undoable, applied to the running game, NOT saved; the user saves or reverts).', 'POST', 'tuning/set',
+    { path: str('field path, e.g. move.speed'), value: str('value text'), file: str('"game" (default) or "view"') }),
+  tool('mealkit_tuning_revert', 'Undo all unsaved tuning changes (back to the file).', 'POST', 'tuning/revert', { file: str('"game" (default) or "view"') }),
   tool('mealkit_perf', 'Latest performance batch: fps, frame ms, p99, sim ms per tick, draw calls.', 'GET', 'perf'),
   tool('mealkit_log', 'Recent log lines of the editor.', 'GET', 'log', { lines: int('how many (default 100, max 500)'), level: str('"warn" for warnings and errors only') }),
   tool('mealkit_play', 'Start playing the open scene in the editor.', 'POST', 'play'),
