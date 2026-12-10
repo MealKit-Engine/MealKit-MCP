@@ -10,8 +10,12 @@ const argIndex = process.argv.indexOf('--project');
 const projectDir = (argIndex > 0 ? process.argv[argIndex + 1] : process.env.MEALKIT_PROJECT) || process.cwd();
 
 export async function findEditor(dir = projectDir) {
+  // The editor first, else a running game exe (both serve agent/ with the same paths)
   let names = [];
-  try { names = readdirSync(join(dir, 'build', 'live')).filter((n) => /^editor-\d+\.json$/.test(n)); } catch { /* none */ }
+  try {
+    const all = readdirSync(join(dir, 'build', 'live'));
+    names = [...all.filter((n) => /^editor-\d+\.json$/.test(n)), ...all.filter((n) => /^game-\d+\.json$/.test(n))];
+  } catch { /* none */ }
   for (const name of names) {
     try {
       const info = JSON.parse(readFileSync(join(dir, 'build', 'live', name), 'utf8'));
@@ -24,7 +28,7 @@ export async function findEditor(dir = projectDir) {
 
 async function call(method, path, params) {
   const editor = await findEditor();
-  if (!editor) throw new Error(`no running MealKit editor found for project ${projectDir} (start it with --project, or set MEALKIT_PROJECT)`);
+  if (!editor) throw new Error(`no running MealKit editor or game found for project ${projectDir} (start it with --project, or set MEALKIT_PROJECT)`);
   const q = new URLSearchParams(Object.entries(params || {}).filter(([, v]) => v !== undefined && v !== '')).toString();
   const url = editor.base + 'agent/' + path + (method === 'GET' && q ? '?' + q : '');
   const r = await fetch(url, {
@@ -54,6 +58,9 @@ export const tools = [
   tool('mealkit_tuning_revert', 'Undo all unsaved tuning changes (back to the file).', 'POST', 'tuning/revert', { file: str('"game" (default) or "view"') }),
   tool('mealkit_perf', 'Latest performance batch: fps, frame ms, p99, sim ms per tick, draw calls.', 'GET', 'perf'),
   tool('mealkit_log', 'Recent log lines of the editor.', 'GET', 'log', { lines: int('how many (default 100, max 500)'), level: str('"warn" for warnings and errors only') }),
+  tool('mealkit_commands', 'List the dev commands of a running game exe (the same table the in-game console, F2, uses).', 'GET', 'commands'),
+  tool('mealkit_command', 'Run one dev command line in a running game exe, e.g. "state flow.phase" or "tuning.set move.speed 9" (JSON result; see mealkit_commands).', 'POST', 'command',
+    { line: str('command and arguments') }),
   tool('mealkit_play', 'Start playing the open scene in the editor.', 'POST', 'play'),
   tool('mealkit_stop', 'Stop playing.', 'POST', 'stop'),
   tool('mealkit_pause', 'Pause the simulation.', 'POST', 'pause'),
