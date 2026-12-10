@@ -1,0 +1,13 @@
+# MealKit-MCP
+
+Stdio MCP server that lets an AI agent ask the running MealKit editor (`agent/` live service, engine `docs/DECISIONS.md` 2026-12-10). First version is **read + run only**: it never changes tuning, scene objects or files.
+
+Tools: `mealkit_state`, `mealkit_scene_objects`, `mealkit_world_state`, `mealkit_tuning`, `mealkit_perf`, `mealkit_log`, `mealkit_play`, `mealkit_stop`, `mealkit_pause`, `mealkit_resume`, `mealkit_step`, `mealkit_capture`.
+
+Register (Node 18+, no dependencies):
+
+```
+claude mcp add mealkit -- node /path/to/MealKit-MCP/server.mjs --project /path/to/game
+```
+
+The editor must be running that project; the bridge finds it through `<project>/build/live/editor-<pid>.json`. Test: `node --test test/`.
