@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -47,6 +47,10 @@ test('command posts the line', async () => {
   await handle({ id: 5, method: 'tools/call', params: { name: 'mealkit_command', arguments: { line: 'state flow.phase' } } });
   assert.ok(seen.some((s) => s === 'POST /tok/agent/command line=state+flow.phase'));
 });
+test('ui tools ask the ui service', async () => {
+  await handle({ id: 6, method: 'tools/call', params: { name: 'mealkit_ui_values', arguments: { screen: 'ui/hud.ui' } } });
+  assert.ok(seen.some((s) => s.startsWith('GET /tok/ui/values?screen=ui%2Fhud.ui')));
+});
 test('no editor is a tool error', async () => {
   server.close();
   mkdirSync(join(dir, 'empty'));
@@ -85,4 +89,48 @@ test('effects are checked with MkFx and listed by name', async () => {
   assert.deepEqual(runs.at(-1), ['MkFx', '--check', join(dir, 'assets', 'effects', 'dust.fx')]);
   const r = await callTool('mealkit_effects', {});
   assert.deepEqual(JSON.parse(r.content[0].text), { dust: { count: '12', color: '1 0 0' } });
+});
+test('render writes a shot line and runs MkRender', async () => {
+  const runs = [];
+  runner.run = async (name, args) => (runs.push([name, ...args]), { code: 0, output: 'GOLDEN a' });
+  await callTool('mealkit_render', { scene: 'scenes/a.scene', x: 1, y: 2, z: 3, name: 'a b' });
+  const out = join(dir, 'build', 'agent', 'render');
+  assert.deepEqual(runs.at(-1), ['MkRender', '--project', dir, '--render-golden', join(out, 'shot.txt'), out]);
+  assert.equal(readFileSync(join(out, 'shot.txt'), 'utf8'), 'a_b scenes/a.scene 1 2 3 0 0\n');
+});
+test('manager list and unknown effect', async () => {
+  const runs = [];
+  runner.run = async (name, args) => (runs.push([name, ...args]), { code: 0, output: 'engine: x' });
+  await callTool('mealkit_manager_list', {});
+  assert.deepEqual(runs.at(-1), ['MealKit-Manager', '--list']);
+  const r = await callTool('mealkit_effect_preview', { effect: 'nope' });
+  assert.equal(r.isError, true);
+});
+
+test('mealkit_project switches only to a project folder', async () => {
+  const other = mkdtempSync(join(tmpdir(), 'mkmcp-other-'));
+  let r = await handle({ id: 40, method: 'tools/call', params: { name: 'mealkit_project', arguments: { path: other } } });
+  assert.equal(r.isError, true);
+  writeFileSync(join(other, 'mealkit.project'), 'name other\n');
+  r = await handle({ id: 41, method: 'tools/call', params: { name: 'mealkit_project', arguments: { path: other } } });
+  assert.equal(r.content[0].text, other);
+  r = await handle({ id: 42, method: 'tools/call', params: { name: 'mealkit_project', arguments: { path: dir } } });
+  assert.equal(r.isError, true); // the fake project has no mealkit.project: stays on "other"
+  writeFileSync(join(dir, 'mealkit.project'), 'name fake\n');
+  r = await handle({ id: 43, method: 'tools/call', params: { name: 'mealkit_project', arguments: { path: dir } } });
+  assert.equal(r.content[0].text, dir);
+});
+
+test('mealkit_build goes through the wrapper', async () => {
+  const saved = runner.command;
+  let seenArgs;
+  runner.command = async (file, args) => { seenArgs = args; return { code: 1, output: '[mk-build] build failed (exit 1)' }; };
+  try {
+    const r = await handle({ id: 44, method: 'tools/call', params: { name: 'mealkit_build', arguments: { repo: 'MealKit', config: 'Editor' } } });
+    if (seenArgs) { // only when the workspace wrapper exists next to this checkout
+      assert.equal(r.isError, true);
+      assert.ok(seenArgs.some((a) => a.endsWith('mk-build.ps1')));
+      assert.deepEqual(seenArgs.slice(-4), ['-Repo', 'MealKit', '-Config', 'Editor']);
+    }
+  } finally { runner.command = saved; }
 });

@@ -1,17 +1,18 @@
 #!/usr/bin/env node
 // MealKit MCP bridge: a stdio MCP server (JSON-RPC 2.0, newline-delimited) that forwards tool calls to the running editor's live
 // service agent/ (docs/DECISIONS.md 2026-12-10). Reads, runs and sets tuning in memory (never saves). No dependencies (Node 18+).
-// Check tools run the command lines of MkQA, MkRender, MkAudio and MkFx (built next to this folder, or under MEALKIT_TOOLS); no editor needed.
+// Check tools run the command lines of MkQA, MkRender, MkAudio, MkFx and MealKit Manager (built next to this folder, or under MEALKIT_TOOLS); no editor needed.
 // Project folder: --project <dir> or MEALKIT_PROJECT. The editor writes <project>/build/live/editor-<pid>.json while it runs.
 import { execFile } from 'node:child_process';
-import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
 const argIndex = process.argv.indexOf('--project');
-const projectDir = (argIndex > 0 ? process.argv[argIndex + 1] : process.env.MEALKIT_PROJECT) || process.cwd();
+// let: mealkit_project switches it for the rest of the session
+let projectDir = resolve((argIndex > 0 ? process.argv[argIndex + 1] : process.env.MEALKIT_PROJECT) || process.cwd());
 
 export async function findEditor(dir = projectDir) {
   // The editor first, else a running game exe (both serve agent/ with the same paths)
@@ -34,7 +35,7 @@ async function call(method, path, params) {
   const editor = await findEditor();
   if (!editor) throw new Error(`no running MealKit editor or game found for project ${projectDir} (start it with --project, or set MEALKIT_PROJECT)`);
   const q = new URLSearchParams(Object.entries(params || {}).filter(([, v]) => v !== undefined && v !== '')).toString();
-  const url = editor.base + 'agent/' + path + (method === 'GET' && q ? '?' + q : '');
+  const url = editor.base + (path.startsWith('ui/') ? path : 'agent/' + path) + (method === 'GET' && q ? '?' + q : '');
   const r = await fetch(url, {
     method,
     headers: method === 'POST' ? { 'Content-Type': 'application/x-www-form-urlencoded' } : undefined,
@@ -51,8 +52,9 @@ const toolsDir = process.env.MEALKIT_TOOLS || join(dirname(fileURLToPath(import.
 // Runs one suite tool and returns { code, output }; tests replace runner.run
 export const runner = {
   run(name, args) {
+    const exeName = name === 'MealKit-Manager' ? 'MealKitManager' : name;
     const os = { win32: 'windows', darwin: 'macos' }[process.platform] || 'linux';
-    const exe = join(toolsDir, name, 'build', os, 'bin', name + (process.platform === 'win32' ? '.exe' : ''));
+    const exe = join(toolsDir, name, 'build', os, 'bin', exeName + (process.platform === 'win32' ? '.exe' : ''));
     if (!existsSync(exe)) return Promise.reject(new Error(`${name} is not built: ${exe}`));
     return new Promise((done, fail) => {
       execFile(exe, args, { cwd: dirname(exe), timeout: 600000, maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
@@ -62,6 +64,55 @@ export const runner = {
     });
   },
 };
+
+// The workspace around this folder (tools/MealKit-MCP): the build wrapper and the engine live there
+const workspaceDir = process.env.MEALKIT_WORKSPACE || resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const engineDir = process.env.MEALKIT_ENGINE || join(workspaceDir, 'MealKit');
+const hostOs = { win32: 'windows', darwin: 'macos' }[process.platform] || 'linux';
+
+// Runs any command; returns { code, output }. Tests replace runner.command.
+runner.command = (file, args, cwd, timeout) => new Promise((done, fail) => {
+  execFile(file, args, { cwd, timeout, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
+    if (err && typeof err.code !== 'number') return fail(new Error(`${file}: ${err.killed ? 'timed out' : err.message}\n${stdout}${stderr}`));
+    done({ code: err ? err.code : 0, output: (stdout + stderr).trim() });
+  });
+});
+
+// mealkit_build: always through the workspace build wrapper (header dependency checks, short output, log in the build folder)
+async function build(a) {
+  const script = join(workspaceDir, '.claude', 'scripts', 'mk-build.ps1');
+  if (!existsSync(script)) throw new Error(`no build wrapper at ${script} (set MEALKIT_WORKSPACE)`);
+  const repo = a.repo ? String(a.repo) : projectDir;
+  const args = ['-NoProfile', ...(process.platform === 'win32' ? ['-ExecutionPolicy', 'Bypass'] : []), '-File', script, '-Repo', repo];
+  if (a.config) args.push('-Config', String(a.config));
+  const { code, output } = await runner.command(process.platform === 'win32' ? 'powershell' : 'pwsh', args, workspaceDir, 3600000);
+  if (code !== 0) throw new Error(output || `build failed (exit ${code})`);
+  return output;
+}
+
+// mealkit_tests: the engine's unit tests; passing tests and log noise are left out of the answer
+async function engineTests(a) {
+  const config = a.config ? String(a.config) : 'Editor';
+  const exe = join(engineDir, 'build', hostOs, config, 'bin', 'mealkit_tests' + (process.platform === 'win32' ? '.exe' : ''));
+  if (!existsSync(exe)) throw new Error(`mealkit_tests is not built: ${exe} (mealkit_build with repo "MealKit" and config "${config}")`);
+  const { code, output } = await runner.command(exe, a.only ? ['--only', String(a.only)] : [], dirname(exe), 1800000);
+  const lines = output.split(/\r?\n/);
+  const kept = lines.filter((l) => !/^ok\s/.test(l) && !/^\[\s*[\d.]+\]\[(WARN|INFO)/.test(l) && l.trim() !== '');
+  const passed = lines.filter((l) => /^ok\s/.test(l)).length;
+  const text = `${passed} passed\n${kept.join('\n')}`;
+  if (code !== 0) throw new Error(text);
+  return text;
+}
+
+// mealkit_project: which game project the other tools act on
+function project(a) {
+  if (a.path) {
+    const dir = resolve(String(a.path));
+    if (!existsSync(join(dir, 'mealkit.project'))) throw new Error(`no mealkit.project in ${dir}`);
+    projectDir = dir;
+  }
+  return projectDir;
+}
 
 // A failed check is a tool error, with the tool's own lines
 async function runTool(name, args) {
@@ -76,16 +127,19 @@ function filesUnder(dir, wanted) {
   } catch { return []; }
 }
 
+function insideAssets(file) {
+  const assets = join(projectDir, 'assets');
+  const path = resolve(assets, file);
+  const rel = relative(assets, path);
+  if (rel.startsWith('..') || isAbsolute(rel)) throw new Error('file must be inside the project\'s assets folder');
+  return path;
+}
+
 // One check command (MkRender --check-scene / --check-terrain, MkFx --check) over one asset file, or every one of the project
 async function checkFiles(tool, flag, folder, wanted, file) {
   const assets = join(projectDir, 'assets');
   let files = filesUnder(join(assets, folder), wanted);
-  if (file) {
-    const path = resolve(assets, file);
-    const rel = relative(assets, path);
-    if (rel.startsWith('..') || isAbsolute(rel)) throw new Error('file must be inside the project\'s assets folder');
-    files = [path];
-  }
+  if (file) files = [insideAssets(file)];
   if (!files.length) return `nothing to check under ${join(assets, folder)}`;
   const lines = [];
   let failed = false;
@@ -113,6 +167,53 @@ function effects() {
   return JSON.stringify(out);
 }
 
+// A file name for build/agent from what the caller gave
+const safeName = (name, fallback) => String(name || fallback).replace(/[^A-Za-z0-9_-]/g, '_');
+
+// MkRender --render-golden: one view (scene and camera) or a shots file, as PNGs under build/agent/render
+async function render(a) {
+  const out = join(projectDir, 'build', 'agent', 'render');
+  mkdirSync(out, { recursive: true });
+  let shots = a.shots_file && resolve(projectDir, a.shots_file);
+  if (!shots) {
+    if (!a.scene) throw new Error('give scene (with x, y, z) or shots_file');
+    const scene = relative(join(projectDir, 'assets'), insideAssets(a.scene)).replaceAll('\\', '/');
+    if (/\s/.test(scene)) throw new Error('scene paths with spaces cannot be rendered');
+    const numbers = [a.x, a.y, a.z, a.yaw, a.pitch].map((v) => Number(v || 0));
+    if (!numbers.every(Number.isFinite)) throw new Error('x, y, z, yaw and pitch must be numbers');
+    const lighting = ['pbr', 'toon', 'unlit'].includes(a.lighting) ? a.lighting : '';
+    shots = join(out, 'shot.txt');
+    writeFileSync(shots, [safeName(a.name, 'view'), scene, ...numbers, lighting].join(' ').trim() + '\n');
+  }
+  return runTool('MkRender', ['--project', projectDir, '--render-golden', shots, out]);
+}
+
+// MkRender --bake-probes: writes assets/probes/*.mkprobe (MkRender does not save the scene)
+async function bakeProbes(scene) {
+  if (!scene) throw new Error('give scene');
+  const file = relative(join(projectDir, 'assets'), insideAssets(scene)).replaceAll('\\', '/');
+  const probes = join(projectDir, 'assets', 'probes');
+  const started = Date.now() - 1000;
+  const output = await runTool('MkRender', ['--project', projectDir, '--file', file, '--bake-probes', '--frames', '600']);
+  const written = filesUnder(probes, (n) => n.endsWith('.mkprobe')).filter((p) => statSync(p).mtimeMs >= started);
+  if (!written.length) throw new Error(`no probe was written (does ${file} have reflection probes?)\n${output}`);
+  return [...written.map((p) => `baked ${relative(projectDir, p)}`),
+    'The scene file was not saved: if a probe was never baked before, bake or save it once in MkRender so the scene points to it.'].join('\n');
+}
+
+// A screenshot of one effect playing in MkFx
+async function effectPreview(a) {
+  const name = String(a.effect || '').replace(/\.fx$/, '');
+  if (!name || !existsSync(insideAssets(join('effects', name + '.fx')))) throw new Error(`no effect named ${a.effect}`);
+  const png = join(projectDir, 'build', 'agent', `fx_${safeName(name)}.png`);
+  mkdirSync(dirname(png), { recursive: true });
+  rmSync(png, { force: true });
+  const frames = Math.min(Math.max(Math.trunc(Number(a.frames)) || 30, 2), 600);
+  await runTool('MkFx', ['--project', projectDir, '--file', name, '--frames', String(frames), '--capture', png]);
+  if (!existsSync(png)) throw new Error('MkFx wrote no screenshot');
+  return png;
+}
+
 // MkAudio --golden writes golden files that don't exist yet: run it on a throwaway folder that links the assets
 async function audioGolden(event) {
   const temp = mkdtempSync(join(tmpdir(), 'mkmcp-audio-'));
@@ -136,6 +237,13 @@ const tool = (name, description, method, path, props = {}) => ({ name, descripti
 const local = (name, description, props, run) => ({ name, description, run, inputSchema: { type: 'object', properties: props } });
 
 export const tools = [
+  local('mealkit_project', 'The game project the other tools act on; with path, switch to another project folder (one with mealkit.project) for the rest of the session.',
+    { path: str('project folder to switch to') }, project),
+  local('mealkit_build', 'Build through the workspace wrapper (mk-build.ps1: header dependency checks; short answer, full log in <build dir>/last_build.log). Default: the current project and its default config.',
+    { repo: str('repository name ("MealKit", "MkRender", ...) or folder; default the current project'), config: str('build config, e.g. Editor, Release, Headless') },
+    build),
+  local('mealkit_tests', 'Run the engine unit tests (mealkit_tests); answers with the failures and the summary only.',
+    { only: str('comma-separated areas, e.g. "net,physics"'), config: str('engine build config whose tests to run (default Editor)') }, engineTests),
   tool('mealkit_state', 'Editor mode (edit/play), open scene, players, simulation timeline (paused, tick).', 'GET', 'state'),
   tool('mealkit_scene_objects', 'Objects of the open scene (id, name, type, position, model).', 'GET', 'scene',
     { type: str('only this object kind'), limit: int('max objects (default 500)') }),
@@ -173,6 +281,20 @@ export const tools = [
     (a) => checkFiles('MkFx', '--check', 'effects', (n) => n.endsWith('.fx'), a.file)),
   local('mealkit_effects', 'The project\'s effects and their values (assets/effects/*.fx). Read only: the user edits them in MkFx.', {},
     async () => effects()),
+  local('mealkit_effect_preview', 'Screenshot of one effect playing in MkFx, saved under <project>/build/agent/; returns the path. Needs a desktop session.',
+    { effect: str('effect name (see mealkit_effects)'), frames: int('frames before the shot (default 30, max 600)') }, effectPreview),
+  local('mealkit_render', 'Render a scene from a camera (or every line of a shots file) with MkRender to PNGs under <project>/build/agent/render/. Needs a desktop session; no editor needed.',
+    { scene: str('scene relative to assets/, e.g. scenes/graybox.scene'), x: { type: 'number' }, y: { type: 'number' }, z: { type: 'number' },
+      yaw: { type: 'number', description: 'radians' }, pitch: { type: 'number', description: 'radians' },
+      lighting: str('pbr, toon or unlit'), name: str('PNG name'),
+      shots_file: str('instead of scene: file of "name scene x y z yaw pitch [lighting]" lines, relative to the project') }, render),
+  local('mealkit_bake_probes', 'Bake a scene\'s reflection probes with MkRender. WRITES assets/probes/*.mkprobe in the project: only when the user asks. Needs a desktop session.',
+    { scene: str('scene relative to assets/') }, (a) => bakeProbes(a.scene)),
+  local('mealkit_manager_list', 'Engines, projects and installed tools that MealKit Manager knows.', {}, () => runTool('MealKit-Manager', ['--list'])),
+  local('mealkit_releases', 'Engine releases in the release index (needs MEALKIT_RELEASE_INDEX). Installs nothing.', {},
+    () => runTool('MealKit-Manager', ['--releases'])),
+  tool('mealkit_ui_screens', 'Open UI screens and their view models, from the running game (or the editor while playing).', 'GET', 'ui/screens'),
+  tool('mealkit_ui_values', 'Current view model values of one open UI screen.', 'GET', 'ui/values', { screen: str('screen path from mealkit_ui_screens, e.g. ui/hud.ui') }),
   local('mealkit_check_audio', 'Compare each sound event\'s rendered loudness with the project\'s golden files (MkAudio). Writes nothing to the project.',
     { event: str('only this event') }, (a) => audioGolden(a.event)),
 ];
