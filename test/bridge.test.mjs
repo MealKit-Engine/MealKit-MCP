@@ -8,7 +8,7 @@ import { join } from 'node:path';
 
 const dir = mkdtempSync(join(tmpdir(), 'mkmcp-'));
 process.env.MEALKIT_PROJECT = dir;
-const { handle, tools, findEditor } = await import('../server.mjs');
+const { handle, tools, findEditor, runner } = await import('../server.mjs');
 
 const seen = [];
 const server = http.createServer((req, res) => {
@@ -54,4 +54,35 @@ test('no editor is a tool error', async () => {
   const r = await findEditor(join(dir, 'empty'));
   assert.equal(r, null);
   process.env.MEALKIT_PROJECT = saved;
+});
+
+const callTool = (name, args) => handle({ id: 9, method: 'tools/call', params: { name, arguments: args } });
+
+test('check tools run the suite command lines', async () => {
+  const runs = [];
+  runner.run = async (name, args) => (runs.push([name, ...args]), { code: 0, output: 'ok' });
+  await callTool('mealkit_qa_tests', { mp_test: true });
+  assert.deepEqual(runs.at(-1), ['MkQA', '--run-tests', '--project', dir, '--mp-test']);
+  await callTool('mealkit_check_scenes', { file: 'scenes/a.scene' });
+  assert.deepEqual(runs.at(-1), ['MkRender', '--check-scene', join(dir, 'assets', 'scenes', 'a.scene')]);
+});
+test('failed check is a tool error', async () => {
+  runner.run = async () => ({ code: 1, output: 'FAIL x' });
+  const r = await callTool('mealkit_qa_tests', {});
+  assert.equal(r.isError, true);
+  assert.match(r.content[0].text, /FAIL x/);
+});
+test('check file cannot leave assets', async () => {
+  const r = await callTool('mealkit_check_scenes', { file: '../../x.scene' });
+  assert.equal(r.isError, true);
+});
+test('effects are checked with MkFx and listed by name', async () => {
+  mkdirSync(join(dir, 'assets', 'effects'), { recursive: true });
+  writeFileSync(join(dir, 'assets', 'effects', 'dust.fx'), '# c\n@format effect 1\ncount 12\ncolor 1 0 0\n');
+  const runs = [];
+  runner.run = async (name, args) => (runs.push([name, ...args]), { code: 0, output: 'FX ok' });
+  await callTool('mealkit_check_effects', {});
+  assert.deepEqual(runs.at(-1), ['MkFx', '--check', join(dir, 'assets', 'effects', 'dust.fx')]);
+  const r = await callTool('mealkit_effects', {});
+  assert.deepEqual(JSON.parse(r.content[0].text), { dust: { count: '12', color: '1 0 0' } });
 });

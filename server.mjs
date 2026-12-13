@@ -1,10 +1,14 @@
 #!/usr/bin/env node
 // MealKit MCP bridge: a stdio MCP server (JSON-RPC 2.0, newline-delimited) that forwards tool calls to the running editor's live
 // service agent/ (docs/DECISIONS.md 2026-12-10). Reads, runs and sets tuning in memory (never saves). No dependencies (Node 18+).
+// Check tools run the command lines of MkQA, MkRender, MkAudio and MkFx (built next to this folder, or under MEALKIT_TOOLS); no editor needed.
 // Project folder: --project <dir> or MEALKIT_PROJECT. The editor writes <project>/build/live/editor-<pid>.json while it runs.
-import { readdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { execFile } from 'node:child_process';
+import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
 
 const argIndex = process.argv.indexOf('--project');
 const projectDir = (argIndex > 0 ? process.argv[argIndex + 1] : process.env.MEALKIT_PROJECT) || process.cwd();
@@ -42,9 +46,94 @@ async function call(method, path, params) {
   return text;
 }
 
+const toolsDir = process.env.MEALKIT_TOOLS || join(dirname(fileURLToPath(import.meta.url)), '..');
+
+// Runs one suite tool and returns { code, output }; tests replace runner.run
+export const runner = {
+  run(name, args) {
+    const os = { win32: 'windows', darwin: 'macos' }[process.platform] || 'linux';
+    const exe = join(toolsDir, name, 'build', os, 'bin', name + (process.platform === 'win32' ? '.exe' : ''));
+    if (!existsSync(exe)) return Promise.reject(new Error(`${name} is not built: ${exe}`));
+    return new Promise((done, fail) => {
+      execFile(exe, args, { cwd: dirname(exe), timeout: 600000, maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
+        if (err && typeof err.code !== 'number') return fail(new Error(`${name}: ${err.killed ? 'timed out' : err.message}\n${stdout}${stderr}`));
+        done({ code: err ? err.code : 0, output: (stdout + stderr).trim() });
+      });
+    });
+  },
+};
+
+// A failed check is a tool error, with the tool's own lines
+async function runTool(name, args) {
+  const { code, output } = await runner.run(name, args);
+  if (code !== 0) throw new Error(output || `${name} exited with ${code}`);
+  return output;
+}
+
+function filesUnder(dir, wanted) {
+  try {
+    return readdirSync(dir, { recursive: true }).map(String).filter(wanted).sort().map((n) => join(dir, n));
+  } catch { return []; }
+}
+
+// One check command (MkRender --check-scene / --check-terrain, MkFx --check) over one asset file, or every one of the project
+async function checkFiles(tool, flag, folder, wanted, file) {
+  const assets = join(projectDir, 'assets');
+  let files = filesUnder(join(assets, folder), wanted);
+  if (file) {
+    const path = resolve(assets, file);
+    const rel = relative(assets, path);
+    if (rel.startsWith('..') || isAbsolute(rel)) throw new Error('file must be inside the project\'s assets folder');
+    files = [path];
+  }
+  if (!files.length) return `nothing to check under ${join(assets, folder)}`;
+  const lines = [];
+  let failed = false;
+  for (const path of files) {
+    const { code, output } = await runner.run(tool, [flag, path]);
+    failed ||= code !== 0;
+    lines.push(`${relative(assets, path)}: ${output}`);
+  }
+  if (failed) throw new Error(lines.join('\n'));
+  return lines.join('\n');
+}
+
+// assets/effects/*.fx as {name: {key: value}} from their "key value" lines
+function effects() {
+  const dir = join(projectDir, 'assets', 'effects');
+  const out = {};
+  for (const path of filesUnder(dir, (n) => n.endsWith('.fx'))) {
+    const values = {};
+    for (const line of readFileSync(path, 'utf8').split(/\r?\n/)) {
+      const m = /^\s*([^#@\s]\S*)\s+(.*?)\s*$/.exec(line);
+      if (m) values[m[1]] = m[2];
+    }
+    out[relative(dir, path).replace(/\.fx$/, '')] = values;
+  }
+  return JSON.stringify(out);
+}
+
+// MkAudio --golden writes golden files that don't exist yet: run it on a throwaway folder that links the assets
+async function audioGolden(event) {
+  const temp = mkdtempSync(join(tmpdir(), 'mkmcp-audio-'));
+  try {
+    symlinkSync(resolve(projectDir, 'assets'), join(temp, 'assets'), 'junction');
+    const golden = join(projectDir, 'tests', 'audio');
+    if (existsSync(golden)) cpSync(golden, join(temp, 'tests', 'audio'), { recursive: true });
+    const output = await runTool('MkAudio', ['--golden', '--project', temp, ...(event ? ['--event', event] : [])]);
+    return /^GOLDEN new /m.test(output)
+      ? `${output}\n"new" = the project has no golden file for that event, so nothing was compared (nothing was written to the project).`
+      : output;
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+}
+
 const str = (d) => ({ type: 'string', description: d });
 const int = (d) => ({ type: 'integer', description: d });
 const tool = (name, description, method, path, props = {}) => ({ name, description, method, path, inputSchema: { type: 'object', properties: props } });
+
+const local = (name, description, props, run) => ({ name, description, run, inputSchema: { type: 'object', properties: props } });
 
 export const tools = [
   tool('mealkit_state', 'Editor mode (edit/play), open scene, players, simulation timeline (paused, tick).', 'GET', 'state'),
@@ -68,6 +157,24 @@ export const tools = [
   tool('mealkit_step', 'Advance one tick while paused.', 'POST', 'step'),
   tool('mealkit_capture', 'Save the editor frame as <project>/build/agent/<name>.png (written after the next frame); returns the path.', 'POST', 'capture',
     { name: str('file name without extension (letters, digits, _ and -)') }),
+  local('mealkit_qa_reports', 'Bug reports, crash reports and replays of the project\'s game (MkQA). No editor needed.', {},
+    () => runTool('MkQA', ['--list', '--project', projectDir])),
+  local('mealkit_qa_tests', 'Run the project\'s scenario tests (MkQA; needs the game\'s headless build, which may be older than the source). Never updates expected values.',
+    { mp_test: { type: 'boolean', description: 'also run the multiplayer test (slower)' } },
+    (a) => runTool('MkQA', ['--run-tests', '--project', projectDir, ...(a.mp_test === true ? ['--mp-test'] : [])])),
+  local('mealkit_check_scenes', 'Check that .scene files read and write back the same (MkRender). No editor needed.',
+    { file: str('one file relative to assets/ (default: every scene)') },
+    (a) => checkFiles('MkRender', '--check-scene', 'scenes', (n) => n.endsWith('.scene'), a.file)),
+  local('mealkit_check_terrain', 'Check the project\'s heightmaps (.png) and scatter files (MkRender).',
+    { file: str('one file relative to assets/ (default: everything in terrain/)') },
+    (a) => checkFiles('MkRender', '--check-terrain', 'terrain', (n) => n.endsWith('.scatter') || n.endsWith('.png'), a.file)),
+  local('mealkit_check_effects', 'Check that the project\'s .fx effect files read like the engine reads them (MkFx). No editor needed.',
+    { file: str('one file relative to assets/ (default: every effect)') },
+    (a) => checkFiles('MkFx', '--check', 'effects', (n) => n.endsWith('.fx'), a.file)),
+  local('mealkit_effects', 'The project\'s effects and their values (assets/effects/*.fx). Read only: the user edits them in MkFx.', {},
+    async () => effects()),
+  local('mealkit_check_audio', 'Compare each sound event\'s rendered loudness with the project\'s golden files (MkAudio). Writes nothing to the project.',
+    { event: str('only this event') }, (a) => audioGolden(a.event)),
 ];
 
 export async function handle(msg) {
@@ -81,7 +188,7 @@ export async function handle(msg) {
     case 'tools/call': {
       const t = tools.find((x) => x.name === params?.name);
       if (!t) return { isError: true, content: [{ type: 'text', text: `unknown tool ${params?.name}` }] };
-      try { return { content: [{ type: 'text', text: await call(t.method, t.path, params.arguments) }] }; }
+      try { return { content: [{ type: 'text', text: await (t.run ? t.run(params.arguments || {}) : call(t.method, t.path, params.arguments)) }] }; }
       catch (e) { return { isError: true, content: [{ type: 'text', text: String(e.message || e) }] }; }
     }
     default:

@@ -4,6 +4,8 @@ Stdio MCP server that lets an AI agent ask the running MealKit editor (`agent/` 
 
 Tools: `mealkit_state`, `mealkit_scene_objects`, `mealkit_world_state`, `mealkit_tuning`, `mealkit_tuning_set`, `mealkit_tuning_revert`, `mealkit_perf`, `mealkit_log`, `mealkit_play`, `mealkit_stop`, `mealkit_pause`, `mealkit_resume`, `mealkit_step`, `mealkit_capture`, and for a running game exe `mealkit_commands` / `mealkit_command` (the dev command table, also the in-game console on F2).
 
+Check tools, no editor needed: `mealkit_qa_reports`, `mealkit_qa_tests` (MkQA), `mealkit_check_scenes`, `mealkit_check_terrain` (MkRender), `mealkit_check_audio` (MkAudio), `mealkit_check_effects` (MkFx), `mealkit_effects` (reads `assets/effects/*.fx`). They run the tools built at `../<tool>/build/<os>/bin` (or `$MEALKIT_TOOLS/<tool>/...`) and never write to the project's files (the multiplayer test writes under `build/`).
+
 The bridge talks to the editor if one is running for the project, else to a game exe started from it (dev builds; shipping builds have no live server). The game's `agent/` has the same paths, except `play`/`stop` (409).
 
 Register (Node 18+, no dependencies):
