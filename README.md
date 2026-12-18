@@ -1,6 +1,6 @@
 # MealKit-MCP
 
-Stdio MCP server that lets an AI agent ask the running MealKit editor (`agent/` live service, engine `docs/DECISIONS.md` 2026-12-10). First version is **read + run + tuning edits in memory**: tuning changes are marked, undoable and never saved by the agent (the user saves or reverts); scenes and files are never changed (scenes are edited in MkRender).
+Stdio MCP server (Node, no build tree: `server.mjs`, 0.1.0, and the tests in `test/bridge.test.mjs`) that lets an AI agent ask the running MealKit editor (`agent/` live service, engine `docs/DECISIONS.md` 2026-12-10). First version is **read + run + tuning edits in memory**: tuning changes are marked, undoable and never saved by the agent (the user saves or reverts); scenes and files are never changed (scenes are edited in MkRender).
 
 Tools: `mealkit_state`, `mealkit_scene_objects`, `mealkit_world_state`, `mealkit_tuning`, `mealkit_tuning_set`, `mealkit_tuning_revert`, `mealkit_perf`, `mealkit_log`, `mealkit_play`, `mealkit_stop`, `mealkit_pause`, `mealkit_resume`, `mealkit_step`, `mealkit_capture`, and for a running game exe `mealkit_commands` / `mealkit_command` (the dev command table, also the in-game console on F2).
 
