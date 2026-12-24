@@ -1,4 +1,4 @@
-// node --test test/: the bridge against a fake editor (info file + HTTP server)
+// node --test: the bridge against a fake editor (info file + HTTP server)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -17,12 +17,18 @@ const server = http.createServer((req, res) => {
   req.on('end', () => {
     seen.push(`${req.method} ${req.url} ${body}`);
     res.setHeader('Content-Type', 'application/json');
+    if (body === 'event=nope') { // what the audio service answers for an event it doesn't know
+      res.statusCode = 404;
+      return res.end('{"ok":false,"error":"no event \'nope\' (saved?)"}');
+    }
     res.end(req.url.endsWith('/api/hello') ? '{"protocol":1}' : '{"ok":true}');
   });
 });
 await new Promise((r) => server.listen(0, '127.0.0.1', r));
 mkdirSync(join(dir, 'build', 'live'), { recursive: true });
 writeFileSync(join(dir, 'build', 'live', 'editor-1.json'), JSON.stringify({ port: server.address().port, token: 'tok' }));
+
+const callTool = (name, args) => handle({ id: 9, method: 'tools/call', params: { name, arguments: args } });
 
 test('lists tools', async () => {
   const r = await handle({ id: 1, method: 'tools/list' });
@@ -51,6 +57,30 @@ test('ui tools ask the ui service', async () => {
   await handle({ id: 6, method: 'tools/call', params: { name: 'mealkit_ui_values', arguments: { screen: 'ui/hud.ui' } } });
   assert.ok(seen.some((s) => s.startsWith('GET /tok/ui/values?screen=ui%2Fhud.ui')));
 });
+test('audio state asks the audio service, not agent/', async () => {
+  const r = await callTool('mealkit_audio_state', {});
+  assert.equal(r.isError, undefined);
+  assert.equal(seen.at(-1), 'GET /tok/audio/state ');
+  await callTool('mealkit_audio_state', { since: 0 });
+  assert.equal(seen.at(-1), 'GET /tok/audio/state?since=0 ');
+});
+test('audio play posts the event, its parameter, or a line', async () => {
+  await callTool('mealkit_audio_play', { event: 'jump' });
+  assert.equal(seen.at(-1), 'POST /tok/audio/play event=jump');
+  await callTool('mealkit_audio_play', { event: 'hit', param: 'speed', value: 0 });
+  assert.equal(seen.at(-1), 'POST /tok/audio/play event=hit&p.speed=0');
+  await callTool('mealkit_audio_play', { event: 'line_go', line: true });
+  assert.equal(seen.at(-1), 'POST /tok/audio/say event=line_go');
+  const count = seen.length;
+  assert.equal((await callTool('mealkit_audio_play', {})).isError, true);
+  assert.equal((await callTool('mealkit_audio_play', { event: 'hit', param: 'speed' })).isError, true);
+  assert.equal(seen.length, count); // nothing was sent
+});
+test('an unknown sound event is a tool error', async () => {
+  const r = await callTool('mealkit_audio_play', { event: 'nope' });
+  assert.equal(r.isError, true);
+  assert.match(r.content[0].text, /404.*nope/);
+});
 test('no editor is a tool error', async () => {
   server.close();
   mkdirSync(join(dir, 'empty'));
@@ -59,8 +89,6 @@ test('no editor is a tool error', async () => {
   assert.equal(r, null);
   process.env.MEALKIT_PROJECT = saved;
 });
-
-const callTool = (name, args) => handle({ id: 9, method: 'tools/call', params: { name, arguments: args } });
 
 test('check tools run the suite command lines', async () => {
   const runs = [];

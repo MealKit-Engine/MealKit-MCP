@@ -35,7 +35,7 @@ async function call(method, path, params) {
   const editor = await findEditor();
   if (!editor) throw new Error(`no running MealKit editor or game found for project ${projectDir} (start it with --project, or set MEALKIT_PROJECT)`);
   const q = new URLSearchParams(Object.entries(params || {}).filter(([, v]) => v !== undefined && v !== '')).toString();
-  const url = editor.base + (path.startsWith('ui/') ? path : 'agent/' + path) + (method === 'GET' && q ? '?' + q : '');
+  const url = editor.base + (/^(ui|audio)\//.test(path) ? path : 'agent/' + path) + (method === 'GET' && q ? '?' + q : '');
   const r = await fetch(url, {
     method,
     headers: method === 'POST' ? { 'Content-Type': 'application/x-www-form-urlencoded' } : undefined,
@@ -230,6 +230,13 @@ async function audioGolden(event) {
   }
 }
 
+// Plays a sound event in the running game or editor: audio/play, or audio/say as a dialogue line
+async function audioPlay(a) {
+  if (!a.event) throw new Error('give event');
+  if ((a.param === undefined) !== (a.value === undefined)) throw new Error('give param and value together');
+  return call('POST', a.line === true ? 'audio/say' : 'audio/play', { event: a.event, ...(a.param !== undefined ? { ['p.' + a.param]: a.value } : {}) });
+}
+
 const str = (d) => ({ type: 'string', description: d });
 const int = (d) => ({ type: 'integer', description: d });
 const tool = (name, description, method, path, props = {}) => ({ name, description, method, path, inputSchema: { type: 'object', properties: props } });
@@ -295,6 +302,11 @@ export const tools = [
     () => runTool('MealKit-Manager', ['--releases'])),
   tool('mealkit_ui_screens', 'Open UI screens and their view models, from the running game (or the editor while playing).', 'GET', 'ui/screens'),
   tool('mealkit_ui_values', 'Current view model values of one open UI screen.', 'GET', 'ui/values', { screen: str('screen path from mealkit_ui_screens, e.g. ui/hud.ui') }),
+  tool('mealkit_audio_state', 'What the sound of the running game (or editor) is doing: voices, buses, music, dialogue lines, banks in memory, and the last sounds it dropped with the reason (cooldown, voice limit, missing clip...). To follow the drops, pass the dropSeq of the last answer as since; a dropSeq smaller than that means the audio was started again: ask once without since.', 'GET', 'audio/state',
+    { since: int('only drops with a higher seq than this') }),
+  local('mealkit_audio_play', 'Play a sound event of assets/sounds.events in the running game (or editor), at the listener. 404: no such event in the saved file, or, with line, an engine without dialogue lines.',
+    { event: str('event name'), param: str('the event\'s parameter, e.g. speed'), value: { type: 'number', description: 'value of param' },
+      line: { type: 'boolean', description: 'say it as a dialogue line: it waits for the line playing now' } }, audioPlay),
   local('mealkit_check_audio', 'Compare each sound event\'s rendered loudness with the project\'s golden files (MkAudio). Writes nothing to the project.',
     { event: str('only this event') }, (a) => audioGolden(a.event)),
 ];
