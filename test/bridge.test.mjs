@@ -109,6 +109,13 @@ test('audio state passes the language, the speaker and the mouth through', async
   await callTool('mealkit_audio_play', { event: 'greet', line: true, params: { speaker: 'guard' } });
   assert.equal(seen.at(-1), 'POST /tok/audio/say event=greet&p.speaker=guard');
 });
+test('audio state passes a sound without a file through', async () => {
+  stateAnswer = '{"voices":[{"event":"wind","virtual":false,"loop":true,"clip":"synth:air","params":{"tension":0.5}}]}';
+  const r = await callTool('mealkit_audio_state', {});
+  assert.equal(r.isError, undefined);
+  for (const part of ['"synth:air"', '"tension"']) assert.ok(r.content[0].text.includes(part), part);
+  stateAnswer = null;
+});
 test('audio state measures CPU time on request', async () => {
   stateAnswer = '{"cpu":{"load":0.1,"buses":[]},"banks":[{"name":"match","loaded":false,"events":2,"bytes":0,"progress":0.5}]}';
   const from = seen.length;
