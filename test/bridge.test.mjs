@@ -69,11 +69,16 @@ test('audio play posts the event, its parameter, or a line', async () => {
   assert.equal(seen.at(-1), 'POST /tok/audio/play event=jump');
   await callTool('mealkit_audio_play', { event: 'hit', param: 'speed', value: 0 });
   assert.equal(seen.at(-1), 'POST /tok/audio/play event=hit&p.speed=0');
+  await callTool('mealkit_audio_play', { event: 'step', params: { surface: 'wood', wet: 3 } });
+  assert.equal(seen.at(-1), 'POST /tok/audio/play event=step&p.surface=wood&p.wet=3');
+  await callTool('mealkit_audio_play', { event: 'step', param: 'surface', value: 'wood' });
+  assert.equal(seen.at(-1), 'POST /tok/audio/play event=step&p.surface=wood');
   await callTool('mealkit_audio_play', { event: 'line_go', line: true });
   assert.equal(seen.at(-1), 'POST /tok/audio/say event=line_go');
   const count = seen.length;
   assert.equal((await callTool('mealkit_audio_play', {})).isError, true);
   assert.equal((await callTool('mealkit_audio_play', { event: 'hit', param: 'speed' })).isError, true);
+  assert.equal((await callTool('mealkit_audio_play', { event: 'step', params: { surface: null } })).isError, true);
   assert.equal(seen.length, count); // nothing was sent
 });
 test('an unknown sound event is a tool error', async () => {

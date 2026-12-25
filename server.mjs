@@ -234,7 +234,10 @@ async function audioGolden(event) {
 async function audioPlay(a) {
   if (!a.event) throw new Error('give event');
   if ((a.param === undefined) !== (a.value === undefined)) throw new Error('give param and value together');
-  return call('POST', a.line === true ? 'audio/say' : 'audio/play', { event: a.event, ...(a.param !== undefined ? { ['p.' + a.param]: a.value } : {}) });
+  const values = { ...(a.params || {}), ...(a.param !== undefined ? { [a.param]: a.value } : {}) };
+  for (const [name, value] of Object.entries(values))
+    if (typeof value !== 'number' && typeof value !== 'string') throw new Error(`params.${name}: give a number or a state name`);
+  return call('POST', a.line === true ? 'audio/say' : 'audio/play', { event: a.event, ...Object.fromEntries(Object.entries(values).map(([name, value]) => ['p.' + name, value])) });
 }
 
 const str = (d) => ({ type: 'string', description: d });
@@ -304,8 +307,9 @@ export const tools = [
   tool('mealkit_ui_values', 'Current view model values of one open UI screen.', 'GET', 'ui/values', { screen: str('screen path from mealkit_ui_screens, e.g. ui/hud.ui') }),
   tool('mealkit_audio_state', 'What the sound of the running game (or editor) is doing: voices, buses, music, dialogue lines, banks in memory, and the last sounds it dropped with the reason (cooldown, voice limit, missing clip...). To follow the drops, pass the dropSeq of the last answer as since; a dropSeq smaller than that means the audio was started again: ask once without since.', 'GET', 'audio/state',
     { since: int('only drops with a higher seq than this') }),
-  local('mealkit_audio_play', 'Play a sound event of assets/sounds.events in the running game (or editor), at the listener. 404: no such event in the saved file, or, with line, an engine without dialogue lines.',
-    { event: str('event name'), param: str('the event\'s parameter, e.g. speed'), value: { type: 'number', description: 'value of param' },
+  local('mealkit_audio_play', 'Play a sound event of assets/sounds.events in the running game (or editor), at the listener. 404: no such event in the saved file, no such state, or, with line, an engine without dialogue lines.',
+    { event: str('event name'), param: str('the event\'s parameter, e.g. speed'), value: { type: ['number', 'string'], description: 'value of param: a number or one of its state names' },
+      params: { type: 'object', additionalProperties: { type: ['number', 'string'] }, description: 'several parameters at once, e.g. {"surface": "wood", "speed": 3}' },
       line: { type: 'boolean', description: 'say it as a dialogue line: it waits for the line playing now' } }, audioPlay),
   local('mealkit_check_audio', 'Compare each sound event\'s rendered loudness with the project\'s golden files (MkAudio). Writes nothing to the project.',
     { event: str('only this event') }, (a) => audioGolden(a.event)),
