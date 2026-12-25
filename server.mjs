@@ -291,6 +291,17 @@ async function audioMix(a) {
   });
 }
 
+async function audioMusic(a) {
+  const asked = [a.stop === true, a.next === true, !!(a.track || a.section)].filter(Boolean).length;
+  if (asked !== 1) throw new Error('give track, section (of the track that plays), next or stop');
+  if (a.at !== undefined && !['immediate', 'beat', 'bar'].includes(a.at)) throw new Error('at: immediate, beat or bar');
+  if (a.at !== undefined && a.stop === true) throw new Error('stop has no at');
+  return call('POST', 'audio/music', { track: a.track, section: a.section, at: a.at, stop: a.stop === true ? 1 : undefined, next: a.next === true ? 1 : undefined }).catch((e) => {
+    if (e.message.startsWith('404') && !e.message.includes('"ok"')) throw new Error('404: this game or editor has an older engine without audio/music');
+    throw e;
+  });
+}
+
 const names = (d) => ({ type: 'array', items: { type: 'string' }, description: d + '; left out: as before, []: none' });
 const int = (d) => ({ type: 'integer', description: d });
 const tool = (name, description, method, path, props = {}) => ({ name, description, method, path, inputSchema: { type: 'object', properties: props } });
@@ -368,6 +379,9 @@ export const tools = [
   local('mealkit_audio_mix', 'Turn a snapshot of assets/sounds.events on or off in the running game (or editor), or choose the output preset (headphones, TV, night). Nothing is written, and the game may set them again itself. mealkit_audio_state lists both under snapshots: output presets have "output":true. 404: none of that name in the saved file.',
     { snapshot: str('snapshot name'), on: { type: 'boolean', description: 'turn the snapshot on or off' }, intensity: { type: 'number', description: 'how much of the snapshot is heard, 0 to 1' },
       output: str('instead of snapshot: the output preset, "" for none') }, audioMix),
+  local('mealkit_audio_music', 'Play music of assets/sounds.events in the running game (or editor): a track or playlist, a section of the track that plays, the next track of the playlist, or stop. Nothing is written, and the game may choose something else itself. mealkit_audio_state shows track, section and what comes next under music. 404: no such track or section in the saved file.',
+    { track: str('track or playlist name'), section: str('section of the track that plays'), at: { type: 'string', enum: ['immediate', 'beat', 'bar'], description: 'when; left out: a track where it says itself, else the next bar' },
+      next: { type: 'boolean', description: 'the next track of the playlist' }, stop: { type: 'boolean', description: 'stop the music' } }, audioMusic),
   local('mealkit_check_audio', 'Compare each sound event\'s rendered loudness with the project\'s golden files (MkAudio). Writes nothing to the project.',
     { event: str('only this event') }, (a) => audioGolden(a.event)),
 ];

@@ -12,7 +12,7 @@ const { handle, tools, findEditor, runner, preview } = await import('../server.m
 
 const seen = [];
 let previewAnswer = null; // [status, body] instead of the usual answer
-let mixAnswer = null; // the same for audio/snapshot and audio/output
+let mixAnswer = null; // the same for audio/snapshot, audio/output and audio/music
 const server = http.createServer((req, res) => {
   let body = '';
   req.on('data', (c) => (body += c));
@@ -27,7 +27,7 @@ const server = http.createServer((req, res) => {
       res.statusCode = previewAnswer[0];
       return res.end(previewAnswer[1]);
     }
-    if (/\/audio\/(snapshot|output)$/.test(req.url) && mixAnswer) {
+    if (/\/audio\/(snapshot|output|music)$/.test(req.url) && mixAnswer) {
       res.statusCode = mixAnswer[0];
       return res.end(mixAnswer[1]);
     }
@@ -128,6 +128,28 @@ test('audio mix: an unknown name, an older engine', async () => {
     assert.equal(r.isError, true);
     assert.match(r.content[0].text, /404.*older engine/);
   }
+  mixAnswer = null;
+});
+test('audio music posts a track, a section, next or stop', async () => {
+  const last = async (args) => {
+    assert.equal((await callTool('mealkit_audio_music', args)).isError, undefined);
+    return seen.at(-1);
+  };
+  assert.equal(await last({ track: 'battle' }), 'POST /tok/audio/music track=battle');
+  assert.equal(await last({ track: 'battle', section: 'b', at: 'beat' }), 'POST /tok/audio/music track=battle&section=b&at=beat');
+  assert.equal(await last({ section: 'a' }), 'POST /tok/audio/music section=a');
+  assert.equal(await last({ next: true, at: 'bar' }), 'POST /tok/audio/music at=bar&next=1');
+  assert.equal(await last({ stop: true }), 'POST /tok/audio/music stop=1');
+  const from = seen.length;
+  for (const bad of [{}, { at: 'bar' }, { track: 'a', stop: true }, { next: true, section: 'a' }, { track: 'a', at: 'soon' }, { stop: true, at: 'bar' }])
+    assert.equal((await callTool('mealkit_audio_music', bad)).isError, true, JSON.stringify(bad));
+  assert.equal(seen.length, from);
+  mixAnswer = [404, '{"error":"not found"}'];
+  const old = await callTool('mealkit_audio_music', { track: 'battle' });
+  assert.match(old.content[0].text, /404.*older engine/);
+  mixAnswer = [404, '{"ok":false,"error":"no music \'gone\' (saved?)"}'];
+  const gone = await callTool('mealkit_audio_music', { track: 'gone' });
+  assert.match(gone.content[0].text, /404.*no music 'gone'/);
   mixAnswer = null;
 });
 test('audio preview sends the text, keeps it alive and ends', async () => {
