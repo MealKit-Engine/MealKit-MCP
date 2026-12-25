@@ -14,6 +14,7 @@ const seen = [];
 let stateAnswer = null; // JSON for GET audio/state
 let previewAnswer = null; // [status, body] instead of the usual answer
 let mixAnswer = null; // the same for audio/snapshot, audio/output and audio/music
+let recordAnswer = null; // (url) => [status, body] for audio/record, audio/record/data and audio/profile
 const server = http.createServer((req, res) => {
   let body = '';
   req.on('data', (c) => (body += c));
@@ -32,6 +33,11 @@ const server = http.createServer((req, res) => {
     if (/\/audio\/(snapshot|output|music)$/.test(req.url) && mixAnswer) {
       res.statusCode = mixAnswer[0];
       return res.end(mixAnswer[1]);
+    }
+    if (/\/audio\/(record|profile)/.test(req.url) && recordAnswer) {
+      const [status, text] = recordAnswer(req.url);
+      res.statusCode = status;
+      return res.end(text);
     }
     res.end(req.url.endsWith('/api/hello') ? '{"protocol":1}' : '{"ok":true}');
   });
@@ -102,6 +108,45 @@ test('audio state passes the language, the speaker and the mouth through', async
   stateAnswer = null;
   await callTool('mealkit_audio_play', { event: 'greet', line: true, params: { speaker: 'guard' } });
   assert.equal(seen.at(-1), 'POST /tok/audio/say event=greet&p.speaker=guard');
+});
+test('audio state measures CPU time on request', async () => {
+  stateAnswer = '{"cpu":{"load":0.1,"buses":[]},"banks":[{"name":"match","loaded":false,"events":2,"bytes":0,"progress":0.5}]}';
+  const from = seen.length;
+  const r = await callTool('mealkit_audio_state', { cpu: true, since: 3 });
+  assert.deepEqual(seen.slice(from).filter((s) => s.includes('/audio/')), ['POST /tok/audio/profile on=1', 'GET /tok/audio/state?since=3 ']);
+  for (const part of ['"load":0.1', '"progress":0.5']) assert.ok(r.content[0].text.includes(part));
+  recordAnswer = () => [404, '{"error":"not found"}'];
+  assert.match((await callTool('mealkit_audio_state', { cpu: true })).content[0].text, /older engine/);
+  recordAnswer = null;
+  stateAnswer = null;
+});
+test('audio record starts, stops and saves a file', async () => {
+  const last = async (args) => {
+    assert.equal((await callTool('mealkit_audio_record', args)).isError, undefined);
+    return seen.at(-1);
+  };
+  assert.equal(await last({ action: 'start' }), 'POST /tok/audio/record on=1');
+  assert.equal(await last({ action: 'start', maxSeconds: 60, sound: true }), 'POST /tok/audio/record on=1&maxSeconds=60&audio=1');
+  assert.equal(await last({ action: 'stop' }), 'POST /tok/audio/record on=0');
+  assert.equal(await last({ action: 'summary' }), 'GET /tok/audio/record ');
+  for (const bad of [{}, { action: 'play' }, { action: 'start', maxSeconds: 5 }, { action: 'stop', sound: true }]) assert.equal((await callTool('mealkit_audio_record', bad)).isError, true, JSON.stringify(bad));
+  const b64 = (s) => Buffer.from(s).toString('base64');
+  const pieces = { 0: [2, 4, 'HEAD1', 'cd'], 4: [4, 7, 'HEAD2', 'efg'], 7: [7, 7, 'HEAD3', ''] }; // the first two chunks are gone already
+  recordAnswer = (url) => {
+    const chunk = /data\?chunk=(\d+)/.exec(url)?.[1];
+    if (chunk === undefined) return [200, '{"on":false,"seconds":5,"bytes":5,"dropped":2}'];
+    const [first, next, head, data] = pieces[chunk];
+    return [200, JSON.stringify({ ok: true, first, next, head: b64(head), data: b64(data) })];
+  };
+  const r = await callTool('mealkit_audio_record', { action: 'save', name: 'boss fight.mkas' });
+  const file = join(dir, 'build', 'agent', 'audio', 'boss_fight.mkas');
+  assert.ok(r.content[0].text.startsWith(file) && r.content[0].text.includes('"dropped":2') && !r.content[0].text.includes('missing in between'));
+  assert.equal(readFileSync(file, 'utf8'), 'HEAD3cdefg');
+  recordAnswer = (url) => (url.includes('data') ? [404, '{"ok":false,"error":"nothing was recorded"}'] : [200, '{"on":false}']);
+  assert.match((await callTool('mealkit_audio_record', { action: 'save' })).content[0].text, /nothing was recorded/);
+  recordAnswer = () => [404, '{"error":"not found"}'];
+  assert.match((await callTool('mealkit_audio_record', { action: 'start' })).content[0].text, /older engine/);
+  recordAnswer = null;
 });
 test('audio play posts the event, its parameter, or a line', async () => {
   await callTool('mealkit_audio_play', { event: 'jump' });
@@ -258,6 +303,16 @@ test('audio recordings asks MkAudio', async () => {
   assert.deepEqual(runs.at(-1), ['MkAudio', '--recordings', '--project', dir, '--language', 'pt-BR']);
   assert.equal((await callTool('mealkit_audio_recordings', { language: '--x' })).isError, true);
   assert.equal((await callTool('mealkit_audio_recordings', { project: join(dir, 'nowhere') })).isError, true);
+  assert.equal(runs.length, 2);
+});
+test('check audio lists the problems of the events file', async () => {
+  const runs = [];
+  runner.run = async (name, args) => (runs.push([name, ...args]), { code: 0, output: 'warning event old: nothing plays it' });
+  await callTool('mealkit_check_audio', { problems: true });
+  assert.deepEqual(runs.at(-1), ['MkAudio', '--check', '--project', dir]);
+  await callTool('mealkit_check_audio', { strict: true });
+  assert.deepEqual(runs.at(-1), ['MkAudio', '--check', '--project', dir, '--strict']);
+  assert.equal((await callTool('mealkit_check_audio', { strict: true, event: 'hit' })).isError, true);
   assert.equal(runs.length, 2);
 });
 test('failed check is a tool error', async () => {

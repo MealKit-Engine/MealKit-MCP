@@ -310,6 +310,46 @@ async function audioMusic(a) {
   });
 }
 
+// Records what the mixer of the running game does. The file is fetched in pieces and written under build/agent/audio
+const oldRecorder = (e) => {
+  if (e.message.startsWith('404') && !e.message.includes('"ok"')) throw new Error('404: this game or editor has an older engine without audio/record');
+  throw e;
+};
+async function audioRecord(a) {
+  if (!['start', 'stop', 'save', 'summary'].includes(a.action)) throw new Error('action: start, stop, save or summary');
+  if (a.maxSeconds !== undefined && !(typeof a.maxSeconds === 'number' && a.maxSeconds >= 10 && a.maxSeconds <= 7200)) throw new Error('maxSeconds: a number from 10 to 7200');
+  if (a.action !== 'start' && (a.maxSeconds !== undefined || a.sound !== undefined)) throw new Error('maxSeconds and sound are for start');
+  if (a.action === 'start') return call('POST', 'audio/record', { on: 1, maxSeconds: a.maxSeconds, audio: a.sound === true ? 1 : undefined }).catch(oldRecorder);
+  if (a.action === 'stop') return call('POST', 'audio/record', { on: 0 }).catch(oldRecorder);
+  const now = await call('GET', 'audio/record', {}).catch(oldRecorder);
+  if (a.action === 'summary') return now;
+  const parts = [];
+  let head = '', lost = 0, from = 0;
+  const end = Date.now() + 60000; // a recording that goes on is read up to about now
+  for (let i = 0; i < 10000 && Date.now() < end; ++i) {
+    const piece = JSON.parse(await call('GET', 'audio/record/data', { chunk: from }).catch(oldRecorder));
+    head = piece.head;
+    if (piece.next === piece.first) break;
+    if (piece.first > from) { // those before are gone from the game too; the ones already read still belong to the file
+      if (parts.length) lost += piece.first - from;
+    }
+    const step = piece.next - piece.first;
+    parts.push(Buffer.from(piece.data, 'base64'));
+    from = piece.next;
+    if (JSON.parse(now).on && step <= 1) break;
+  }
+  if (!parts.length) throw new Error('the recording is still empty');
+  const file = join(projectDir, 'build', 'agent', 'audio', safeName(String(a.name || '').replace(/\.mkas$/, ''), 'recording') + '.mkas');
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, Buffer.concat([Buffer.from(head, 'base64'), ...parts]));
+  return `${file}\n${now}${lost ? `\n${lost} chunk(s) of a second are missing in between` : ''}\nOpen it in MkAudio (Profiler, Open...).`;
+}
+
+// Problems of the events file. MkAudio reads the project's code itself: also names the code plays that no event has, and events nothing plays
+function audioProblems(strict) {
+  return runTool('MkAudio', ['--check', '--project', projectDir, ...(strict ? ['--strict'] : [])]);
+}
+
 const names = (d) => ({ type: 'array', items: { type: 'string' }, description: d + '; left out: as before, []: none' });
 const int = (d) => ({ type: 'integer', description: d });
 const tool = (name, description, method, path, props = {}) => ({ name, description, method, path, inputSchema: { type: 'object', properties: props } });
@@ -375,8 +415,17 @@ export const tools = [
     () => runTool('MealKit-Manager', ['--releases'])),
   tool('mealkit_ui_screens', 'Open UI screens and their view models, from the running game (or the editor while playing).', 'GET', 'ui/screens'),
   tool('mealkit_ui_values', 'Current view model values of one open UI screen.', 'GET', 'ui/values', { screen: str('screen path from mealkit_ui_screens, e.g. ui/hud.ui') }),
-  tool('mealkit_audio_state', 'What the sound of the running game (or editor) is doing: voices, buses, music, dialogue lines (with dialogue, speaker and how far the mouth is open), subtitles, the language of the voices, banks in memory, and the last sounds it dropped with the reason (cooldown, voice limit, missing clip...). A voice has how much walls block it, and in scenes with rooms its room and whether it comes through a portal; under spatial, a portal with the same room as a and b does nothing, and roomBoxes, portals and listeners have places (y is up, yaw in radians) for a map. To follow the drops, pass the dropSeq of the last answer as since; a dropSeq smaller than that means the audio was started again: ask once without since. With notices it also tells what sounds and music did: started, ended and why, markers, beats, bars. Pass 0 first, which starts the recording, then the noticeSeq of the last answer; it stops 5 seconds after the last such call.', 'GET', 'audio/state',
-    { since: int('only drops with a higher seq than this'), notices: int('also notices with a higher seq than this; 0 to start') }),
+  local('mealkit_audio_state', 'What the sound of the running game (or editor) is doing: voices, buses, music, dialogue lines (with dialogue, speaker and how far the mouth is open), subtitles, the language of the voices, banks in memory (with progress while one loads in the background), and the last sounds it dropped with the reason (cooldown, voice limit, missing clip...). A voice has how much walls block it, and in scenes with rooms its room and whether it comes through a portal; under spatial, a portal with the same room as a and b does nothing, and roomBoxes, portals and listeners have places (y is up, yaw in radians) for a map. To follow the drops, pass the dropSeq of the last answer as since; a dropSeq smaller than that means the audio was started again: ask once without since. With notices it also tells what sounds and music did: started, ended and why, markers, beats, bars. Pass 0 first, which starts the recording, then the noticeSeq of the last answer; it stops 5 seconds after the last such call. With cpu it measures what the audio thread and the effects of each bus cost: cpu.load is 1 when it is just in time; call it again after a second for real numbers.', {
+    cpu: { type: 'boolean', description: 'also measure CPU time' }, since: int('only drops with a higher seq than this'), notices: int('also notices with a higher seq than this; 0 to start') }, async ({ cpu, ...rest }) => {
+    if (cpu === true)
+      await call('POST', 'audio/profile', { on: 1 }).catch((e) => {
+        throw e.message.startsWith('404') && !e.message.includes('"ok"') ? new Error('404: this game or editor has an older engine without audio/profile') : e;
+      });
+    return call('GET', 'audio/state', rest);
+  }),
+  local('mealkit_audio_record', 'Record what the sound of the running game (or editor) does over time (voices, buses, music, dropped sounds; 30 times a second), to look at afterwards in MkAudio. start, play the part in question, then stop and save: save writes build/agent/audio/<name>.mkas and answers with its path. summary: how long it is now.',
+    { action: { type: 'string', enum: ['start', 'stop', 'save', 'summary'], description: 'what to do' }, maxSeconds: { type: 'number', description: 'with start: keep only the last seconds, 10 to 7200 (default 1800)' },
+      sound: { type: 'boolean', description: 'with start: also the sound itself, the last 120 seconds' }, name: str('with save: file name') }, audioRecord),
   local('mealkit_audio_play', 'Play a sound event of assets/sounds.events in the running game (or editor), at the listener. 404: no such event in the saved file, no such state, or, with line, an engine without dialogue lines.',
     { event: str('event name'), param: str('the event\'s parameter, e.g. speed'), value: { type: ['number', 'string'], description: 'value of param: a number or one of its state names' },
       params: { type: 'object', additionalProperties: { type: ['number', 'string'] }, description: 'several parameters at once, e.g. {"surface": "wood", "speed": 3}' },
@@ -392,8 +441,12 @@ export const tools = [
       next: { type: 'boolean', description: 'the next track of the playlist' }, stop: { type: 'boolean', description: 'stop the music' } }, audioMusic),
   local('mealkit_audio_recordings', 'Voice recordings the project still needs (MkAudio): files missing in a language, and placeholders made by text-to-speech. Languages are the folders of assets/voices/. No editor needed; writes nothing.',
     { project: str('project folder (default: the current project)'), language: str('only this language, e.g. en') }, audioRecordings),
-  local('mealkit_check_audio', 'Compare each sound event\'s rendered loudness with the project\'s golden files (MkAudio). Writes nothing to the project.',
-    { event: str('only this event') }, (a) => audioGolden(a.event)),
+  local('mealkit_check_audio', 'Compare each sound event\'s rendered loudness with the project\'s golden files (MkAudio). Writes nothing to the project. With problems or strict it lists the mistakes in assets/sounds.events instead: missing clips, names the code plays that no event has, events nothing plays, and more.',
+    { event: str('only this event'), problems: { type: 'boolean', description: 'list problems of the events file instead' }, strict: { type: 'boolean', description: 'as problems, and a warning fails too' } },
+    (a) => {
+      if ((a.problems === true || a.strict === true) && a.event) throw new Error('problems are for the whole file: leave event out');
+      return a.problems === true || a.strict === true ? audioProblems(a.strict === true) : audioGolden(a.event);
+    }),
 ];
 
 export async function handle(msg) {
