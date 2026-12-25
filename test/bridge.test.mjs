@@ -12,6 +12,7 @@ const { handle, tools, findEditor, runner, preview } = await import('../server.m
 
 const seen = [];
 let previewAnswer = null; // [status, body] instead of the usual answer
+let mixAnswer = null; // the same for audio/snapshot and audio/output
 const server = http.createServer((req, res) => {
   let body = '';
   req.on('data', (c) => (body += c));
@@ -25,6 +26,10 @@ const server = http.createServer((req, res) => {
     if (req.url.endsWith('/audio/preview') && previewAnswer) {
       res.statusCode = previewAnswer[0];
       return res.end(previewAnswer[1]);
+    }
+    if (/\/audio\/(snapshot|output)$/.test(req.url) && mixAnswer) {
+      res.statusCode = mixAnswer[0];
+      return res.end(mixAnswer[1]);
     }
     res.end(req.url.endsWith('/api/hello') ? '{"protocol":1}' : '{"ok":true}');
   });
@@ -92,6 +97,36 @@ test('an unknown sound event is a tool error', async () => {
   const r = await callTool('mealkit_audio_play', { event: 'nope' });
   assert.equal(r.isError, true);
   assert.match(r.content[0].text, /404.*nope/);
+});
+test('audio mix posts a snapshot or the output preset', async () => {
+  const last = async (args) => {
+    assert.equal((await callTool('mealkit_audio_mix', args)).isError, undefined);
+    return seen.at(-1);
+  };
+  assert.equal(await last({ snapshot: 'pause', on: true }), 'POST /tok/audio/snapshot name=pause&on=1');
+  assert.equal(await last({ snapshot: 'pause', on: false }), 'POST /tok/audio/snapshot name=pause&on=0');
+  assert.equal(await last({ snapshot: 'pause', intensity: 0 }), 'POST /tok/audio/snapshot name=pause&intensity=0');
+  assert.equal(await last({ snapshot: 'pause', on: true, intensity: 0.5 }), 'POST /tok/audio/snapshot name=pause&on=1&intensity=0.5');
+  assert.equal(await last({ output: 'night' }), 'POST /tok/audio/output name=night');
+  assert.equal(await last({ output: '' }), 'POST /tok/audio/output name=');
+  const from = seen.length;
+  for (const bad of [{}, { snapshot: '' }, { snapshot: 'pause' }, { snapshot: 'pause', output: 'night' }, { snapshot: 'pause', on: 1 }, { snapshot: 'pause', intensity: 2 }, { snapshot: 'pause', intensity: '1' },
+    { output: 'night', on: true }, { on: true }])
+    assert.equal((await callTool('mealkit_audio_mix', bad)).isError, true, JSON.stringify(bad));
+  assert.equal(seen.length, from);
+});
+test('audio mix: an unknown name, an older engine', async () => {
+  mixAnswer = [404, '{"ok":false,"error":"no snapshot \'gone\' (saved?)"}'];
+  let r = await callTool('mealkit_audio_mix', { snapshot: 'gone', on: true });
+  assert.equal(r.isError, true);
+  assert.match(r.content[0].text, /404.*no snapshot 'gone'/);
+  mixAnswer = [404, '{"error":"not found"}'];
+  for (const args of [{ snapshot: 'pause', on: true }, { output: 'night' }]) {
+    r = await callTool('mealkit_audio_mix', args);
+    assert.equal(r.isError, true);
+    assert.match(r.content[0].text, /404.*older engine/);
+  }
+  mixAnswer = null;
 });
 test('audio preview sends the text, keeps it alive and ends', async () => {
   const session = 'session=' + preview.session;

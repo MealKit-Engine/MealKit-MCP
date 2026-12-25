@@ -275,6 +275,22 @@ async function audioPreview(a) {
 }
 
 const str = (d) => ({ type: 'string', description: d });
+// Snapshots and output presets of the running game. Nothing is written
+async function audioMix(a) {
+  const isSnapshot = typeof a.snapshot === 'string' && a.snapshot !== '';
+  if (isSnapshot === (typeof a.output === 'string')) throw new Error('give snapshot (with on, intensity or both) or output ("" for none)');
+  if (!isSnapshot && (a.on !== undefined || a.intensity !== undefined)) throw new Error('on and intensity are for a snapshot: an output preset is on until another one, or ""');
+  if (isSnapshot && a.on === undefined && a.intensity === undefined) throw new Error('give on, intensity or both');
+  if (a.on !== undefined && typeof a.on !== 'boolean') throw new Error('on: true or false');
+  if (a.intensity !== undefined && !(typeof a.intensity === 'number' && a.intensity >= 0 && a.intensity <= 1)) throw new Error('intensity: a number from 0 to 1');
+  const sent = isSnapshot ? call('POST', 'audio/snapshot', { name: a.snapshot, on: a.on === undefined ? undefined : a.on ? 1 : 0, intensity: a.intensity })
+    : call('POST', 'audio/output', { name: [a.output] }); // as a list: an empty name is sent too
+  return sent.catch((e) => {
+    if (e.message.startsWith('404') && !e.message.includes('"ok"')) throw new Error('404: this game or editor has an older engine without audio/snapshot and audio/output');
+    throw e;
+  });
+}
+
 const names = (d) => ({ type: 'array', items: { type: 'string' }, description: d + '; left out: as before, []: none' });
 const int = (d) => ({ type: 'integer', description: d });
 const tool = (name, description, method, path, props = {}) => ({ name, description, method, path, inputSchema: { type: 'object', properties: props } });
@@ -349,6 +365,9 @@ export const tools = [
   local('mealkit_audio_preview', 'Hear an unsaved assets/sounds.events in the running game (or editor): the whole file as text. Nothing is written, and errors in it change nothing (400). It stays until end, until the file on disk changes, or until another tool previews (409). Then try events with mealkit_audio_play.',
     { text: str('the whole events file, not a part of it'), end: { type: 'boolean', description: 'go back to the file on disk' },
       muteEvents: names('events not heard'), soloEvents: names('only these events are heard'), muteBuses: names('buses not heard'), soloBuses: names('only these buses are heard') }, audioPreview),
+  local('mealkit_audio_mix', 'Turn a snapshot of assets/sounds.events on or off in the running game (or editor), or choose the output preset (headphones, TV, night). Nothing is written, and the game may set them again itself. mealkit_audio_state lists both under snapshots: output presets have "output":true. 404: none of that name in the saved file.',
+    { snapshot: str('snapshot name'), on: { type: 'boolean', description: 'turn the snapshot on or off' }, intensity: { type: 'number', description: 'how much of the snapshot is heard, 0 to 1' },
+      output: str('instead of snapshot: the output preset, "" for none') }, audioMix),
   local('mealkit_check_audio', 'Compare each sound event\'s rendered loudness with the project\'s golden files (MkAudio). Writes nothing to the project.',
     { event: str('only this event') }, (a) => audioGolden(a.event)),
 ];
