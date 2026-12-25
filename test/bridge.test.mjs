@@ -74,6 +74,8 @@ test('audio state asks the audio service, not agent/', async () => {
   assert.equal(seen.at(-1), 'GET /tok/audio/state ');
   await callTool('mealkit_audio_state', { since: 0 });
   assert.equal(seen.at(-1), 'GET /tok/audio/state?since=0 ');
+  await callTool('mealkit_audio_state', { since: 57, notices: 0 });
+  assert.equal(seen.at(-1), 'GET /tok/audio/state?since=57&notices=0 ');
 });
 test('audio play posts the event, its parameter, or a line', async () => {
   await callTool('mealkit_audio_play', { event: 'jump' });
