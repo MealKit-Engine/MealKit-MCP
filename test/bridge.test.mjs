@@ -80,14 +80,14 @@ test('audio state asks the audio service, not agent/', async () => {
   assert.equal(seen.at(-1), 'GET /tok/audio/state?since=57&notices=0 ');
 });
 test('audio state passes rooms and portals through', async () => {
-  const portal = { name: 'door', open: 1, a: 'hall', b: 'cellar' };
+  const portal = { name: 'door', open: 1, a: 'hall', b: 'cellar', x: 0, y: 1, z: 4, hw: 0.5, hh: 1, yaw: 0 };
   stateAnswer = JSON.stringify({
     voices: [{ event: 'hum', listener: 0, blocked: 0.4, room: 'cellar', path: 'portal' }],
-    spatial: { rays: 5, rooms: ['hall', 'cellar'], portals: [portal], spatializer: '', channels: 2 },
+    spatial: { rays: 5, rooms: ['hall', 'cellar'], portals: [portal], roomBoxes: [{ room: 'hall', x: -5, y: 1, z: 0, hx: 5, hy: 2, hz: 5, yaw: 0 }], listeners: [{ listener: 0, x: -2, y: 1.6, z: 0, yaw: 1.57 }], spatializer: '', channels: 2 },
   });
   let r = await callTool('mealkit_audio_state', {});
   assert.equal(r.isError, undefined);
-  for (const part of ['"path"', '"portal"', '"blocked"', '"rooms"', '"cellar"', '"channels"']) assert.ok(r.content[0].text.includes(part), part);
+  for (const part of ['"path"', '"portal"', '"blocked"', '"rooms"', '"cellar"', '"channels"', '"roomBoxes"', '"listeners"', '"hw"']) assert.ok(r.content[0].text.includes(part), part);
   stateAnswer = '{"voices":[{"event":"hum","occlusion":1}],"spatial":{"rays":4}}'; // an engine before mkaudio 0.15.0
   r = await callTool('mealkit_audio_state', {});
   assert.equal(r.isError, undefined);
