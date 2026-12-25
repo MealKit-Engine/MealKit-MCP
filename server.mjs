@@ -216,6 +216,14 @@ async function effectPreview(a) {
   return png;
 }
 
+// Which voices still have to be recorded
+function audioRecordings(a) {
+  if (a.language !== undefined && !/^[a-z]{2,3}(-[A-Za-z0-9]+)*$/.test(String(a.language))) throw new Error('language: a folder of assets/voices/, e.g. en or pt-BR');
+  const dir = a.project ? resolve(String(a.project)) : projectDir;
+  if (a.project && !existsSync(join(dir, 'mealkit.project'))) throw new Error(`no mealkit.project in ${dir}`);
+  return runTool('MkAudio', ['--recordings', '--project', dir, ...(a.language ? ['--language', String(a.language)] : [])]);
+}
+
 // MkAudio --golden writes golden files that don't exist yet: run it on a throwaway folder that links the assets
 async function audioGolden(event) {
   const temp = mkdtempSync(join(tmpdir(), 'mkmcp-audio-'));
@@ -367,12 +375,12 @@ export const tools = [
     () => runTool('MealKit-Manager', ['--releases'])),
   tool('mealkit_ui_screens', 'Open UI screens and their view models, from the running game (or the editor while playing).', 'GET', 'ui/screens'),
   tool('mealkit_ui_values', 'Current view model values of one open UI screen.', 'GET', 'ui/values', { screen: str('screen path from mealkit_ui_screens, e.g. ui/hud.ui') }),
-  tool('mealkit_audio_state', 'What the sound of the running game (or editor) is doing: voices, buses, music, dialogue lines, banks in memory, and the last sounds it dropped with the reason (cooldown, voice limit, missing clip...). A voice has how much walls block it, and in scenes with rooms its room and whether it comes through a portal; under spatial, a portal with the same room as a and b does nothing. To follow the drops, pass the dropSeq of the last answer as since; a dropSeq smaller than that means the audio was started again: ask once without since. With notices it also tells what sounds and music did: started, ended and why, markers, beats, bars. Pass 0 first, which starts the recording, then the noticeSeq of the last answer; it stops 5 seconds after the last such call.', 'GET', 'audio/state',
+  tool('mealkit_audio_state', 'What the sound of the running game (or editor) is doing: voices, buses, music, dialogue lines (with dialogue, speaker and how far the mouth is open), subtitles, the language of the voices, banks in memory, and the last sounds it dropped with the reason (cooldown, voice limit, missing clip...). A voice has how much walls block it, and in scenes with rooms its room and whether it comes through a portal; under spatial, a portal with the same room as a and b does nothing. To follow the drops, pass the dropSeq of the last answer as since; a dropSeq smaller than that means the audio was started again: ask once without since. With notices it also tells what sounds and music did: started, ended and why, markers, beats, bars. Pass 0 first, which starts the recording, then the noticeSeq of the last answer; it stops 5 seconds after the last such call.', 'GET', 'audio/state',
     { since: int('only drops with a higher seq than this'), notices: int('also notices with a higher seq than this; 0 to start') }),
   local('mealkit_audio_play', 'Play a sound event of assets/sounds.events in the running game (or editor), at the listener. 404: no such event in the saved file, no such state, or, with line, an engine without dialogue lines.',
     { event: str('event name'), param: str('the event\'s parameter, e.g. speed'), value: { type: ['number', 'string'], description: 'value of param: a number or one of its state names' },
       params: { type: 'object', additionalProperties: { type: ['number', 'string'] }, description: 'several parameters at once, e.g. {"surface": "wood", "speed": 3}' },
-      line: { type: 'boolean', description: 'say it as a dialogue line: it waits for the line playing now' } }, audioPlay),
+      line: { type: 'boolean', description: 'say it as a dialogue line: it waits for the line playing now. event may then also be the name of a dialogue; its line is picked by params, e.g. {"speaker": "guard", "health": 0.2}' } }, audioPlay),
   local('mealkit_audio_preview', 'Hear an unsaved assets/sounds.events in the running game (or editor): the whole file as text. Nothing is written, and errors in it change nothing (400). It stays until end, until the file on disk changes, or until another tool previews (409). Then try events with mealkit_audio_play.',
     { text: str('the whole events file, not a part of it'), end: { type: 'boolean', description: 'go back to the file on disk' },
       muteEvents: names('events not heard'), soloEvents: names('only these events are heard'), muteBuses: names('buses not heard'), soloBuses: names('only these buses are heard') }, audioPreview),
@@ -382,6 +390,8 @@ export const tools = [
   local('mealkit_audio_music', 'Play music of assets/sounds.events in the running game (or editor): a track or playlist, a section of the track that plays, the next track of the playlist, or stop. Nothing is written, and the game may choose something else itself. mealkit_audio_state shows track, section and what comes next under music. 404: no such track or section in the saved file.',
     { track: str('track or playlist name'), section: str('section of the track that plays'), at: { type: 'string', enum: ['immediate', 'beat', 'bar'], description: 'when; left out: a track where it says itself, else the next bar' },
       next: { type: 'boolean', description: 'the next track of the playlist' }, stop: { type: 'boolean', description: 'stop the music' } }, audioMusic),
+  local('mealkit_audio_recordings', 'Voice recordings the project still needs (MkAudio): files missing in a language, and placeholders made by text-to-speech. Languages are the folders of assets/voices/. No editor needed; writes nothing.',
+    { project: str('project folder (default: the current project)'), language: str('only this language, e.g. en') }, audioRecordings),
   local('mealkit_check_audio', 'Compare each sound event\'s rendered loudness with the project\'s golden files (MkAudio). Writes nothing to the project.',
     { event: str('only this event') }, (a) => audioGolden(a.event)),
 ];

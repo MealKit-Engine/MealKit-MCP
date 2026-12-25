@@ -94,6 +94,15 @@ test('audio state passes rooms and portals through', async () => {
   assert.ok(r.content[0].text.includes('"hum"') && !r.content[0].text.includes('rooms'));
   stateAnswer = null;
 });
+test('audio state passes the language, the speaker and the mouth through', async () => {
+  stateAnswer = JSON.stringify({ lines: [{ event: 'hi.guard', playing: true, dialogue: 'greet', speaker: 'guard', mouth: 0.6 }], language: 'ko', voiceLanguages: ['en', 'ko'], subtitles: [{ key: 'hi', speaker: 'guard', left: 1.5 }] });
+  const r = await callTool('mealkit_audio_state', {});
+  assert.equal(r.isError, undefined);
+  for (const part of ['"greet"', '"speaker"', '"mouth"', '"voiceLanguages"', '"subtitles"']) assert.ok(r.content[0].text.includes(part), part);
+  stateAnswer = null;
+  await callTool('mealkit_audio_play', { event: 'greet', line: true, params: { speaker: 'guard' } });
+  assert.equal(seen.at(-1), 'POST /tok/audio/say event=greet&p.speaker=guard');
+});
 test('audio play posts the event, its parameter, or a line', async () => {
   await callTool('mealkit_audio_play', { event: 'jump' });
   assert.equal(seen.at(-1), 'POST /tok/audio/play event=jump');
@@ -238,6 +247,18 @@ test('check tools run the suite command lines', async () => {
   assert.deepEqual(runs.at(-1), ['MkQA', '--run-tests', '--project', dir, '--mp-test']);
   await callTool('mealkit_check_scenes', { file: 'scenes/a.scene' });
   assert.deepEqual(runs.at(-1), ['MkRender', '--check-scene', join(dir, 'assets', 'scenes', 'a.scene')]);
+});
+test('audio recordings asks MkAudio', async () => {
+  const runs = [];
+  runner.run = async (name, args) => (runs.push([name, ...args]), { code: 0, output: 'RECORDING missing en guard/hurt.wav' });
+  const r = await callTool('mealkit_audio_recordings', {});
+  assert.deepEqual(runs.at(-1), ['MkAudio', '--recordings', '--project', dir]);
+  assert.match(r.content[0].text, /missing en/);
+  await callTool('mealkit_audio_recordings', { language: 'pt-BR' });
+  assert.deepEqual(runs.at(-1), ['MkAudio', '--recordings', '--project', dir, '--language', 'pt-BR']);
+  assert.equal((await callTool('mealkit_audio_recordings', { language: '--x' })).isError, true);
+  assert.equal((await callTool('mealkit_audio_recordings', { project: join(dir, 'nowhere') })).isError, true);
+  assert.equal(runs.length, 2);
 });
 test('failed check is a tool error', async () => {
   runner.run = async () => ({ code: 1, output: 'FAIL x' });
