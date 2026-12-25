@@ -79,6 +79,7 @@ test('audio play posts the event, its parameter, or a line', async () => {
   assert.equal((await callTool('mealkit_audio_play', {})).isError, true);
   assert.equal((await callTool('mealkit_audio_play', { event: 'hit', param: 'speed' })).isError, true);
   assert.equal((await callTool('mealkit_audio_play', { event: 'step', params: { surface: null } })).isError, true);
+  assert.equal((await callTool('mealkit_audio_play', { event: 'step', params: { surface: '' } })).isError, true);
   assert.equal(seen.length, count); // nothing was sent
 });
 test('an unknown sound event is a tool error', async () => {

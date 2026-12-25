@@ -236,7 +236,7 @@ async function audioPlay(a) {
   if ((a.param === undefined) !== (a.value === undefined)) throw new Error('give param and value together');
   const values = { ...(a.params || {}), ...(a.param !== undefined ? { [a.param]: a.value } : {}) };
   for (const [name, value] of Object.entries(values))
-    if (typeof value !== 'number' && typeof value !== 'string') throw new Error(`params.${name}: give a number or a state name`);
+    if (typeof value !== 'number' && (typeof value !== 'string' || value === '')) throw new Error(`params.${name}: give a number or a state name`);
   return call('POST', a.line === true ? 'audio/say' : 'audio/play', { event: a.event, ...Object.fromEntries(Object.entries(values).map(([name, value]) => ['p.' + name, value])) });
 }
 
