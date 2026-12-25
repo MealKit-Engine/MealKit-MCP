@@ -2,15 +2,16 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { rmSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const dir = mkdtempSync(join(tmpdir(), 'mkmcp-'));
 process.env.MEALKIT_PROJECT = dir;
-const { handle, tools, findEditor, runner } = await import('../server.mjs');
+const { handle, tools, findEditor, runner, preview } = await import('../server.mjs');
 
 const seen = [];
+let previewAnswer = null; // [status, body] instead of the usual answer
 const server = http.createServer((req, res) => {
   let body = '';
   req.on('data', (c) => (body += c));
@@ -21,6 +22,10 @@ const server = http.createServer((req, res) => {
       res.statusCode = 404;
       return res.end('{"ok":false,"error":"no event \'nope\' (saved?)"}');
     }
+    if (req.url.endsWith('/audio/preview') && previewAnswer) {
+      res.statusCode = previewAnswer[0];
+      return res.end(previewAnswer[1]);
+    }
     res.end(req.url.endsWith('/api/hello') ? '{"protocol":1}' : '{"ok":true}');
   });
 });
@@ -28,6 +33,7 @@ await new Promise((r) => server.listen(0, '127.0.0.1', r));
 mkdirSync(join(dir, 'build', 'live'), { recursive: true });
 writeFileSync(join(dir, 'build', 'live', 'editor-1.json'), JSON.stringify({ port: server.address().port, token: 'tok' }));
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const callTool = (name, args) => handle({ id: 9, method: 'tools/call', params: { name, arguments: args } });
 
 test('lists tools', async () => {
@@ -86,6 +92,59 @@ test('an unknown sound event is a tool error', async () => {
   const r = await callTool('mealkit_audio_play', { event: 'nope' });
   assert.equal(r.isError, true);
   assert.match(r.content[0].text, /404.*nope/);
+});
+test('audio preview sends the text, keeps it alive and ends', async () => {
+  const session = 'session=' + preview.session;
+  const sent = (from) => seen.slice(from).filter((s) => s.includes('audio/preview'));
+  preview.every = 20;
+  let from = seen.length;
+  for (const bad of [{}, { text: ' ' }, { muteEvents: 'hit' }, { text: 'x', soloBuses: [1] }]) assert.equal((await callTool('mealkit_audio_preview', bad)).isError, true);
+  assert.deepEqual(sent(from), []);
+  assert.equal(preview.timer, null);
+  const r = await callTool('mealkit_audio_preview', { text: 'event a\nclips a.wav\n', muteEvents: ['b', 'c'], soloBuses: [] });
+  assert.equal(r.isError, undefined);
+  assert.equal(sent(from)[0], `POST /tok/audio/preview ${session}&text=event+a%0Aclips+a.wav%0A&muteEvents=b%0Ac&soloBuses=`);
+  await sleep(200);
+  assert.ok(sent(from).length > 2 && sent(from).slice(1).every((s) => s === 'POST /tok/audio/preview ' + session)); // kept alive
+  await callTool('mealkit_audio_preview', { end: true });
+  assert.equal(sent(from).at(-1), `POST /tok/audio/preview ${session}&end=1`);
+  assert.equal(preview.timer, null);
+});
+test('audio preview: refused text, a lost preview, an older engine', async () => {
+  previewAnswer = [400, '{"ok":false,"error":"line 3: bad value"}'];
+  let r = await callTool('mealkit_audio_preview', { text: 'event a b' });
+  assert.equal(r.isError, true);
+  assert.match(r.content[0].text, /400.*line 3/);
+  assert.equal(preview.timer, null);
+  previewAnswer = [404, '{"error":"not found"}'];
+  r = await callTool('mealkit_audio_preview', { text: 'event a' });
+  assert.equal(r.isError, true);
+  assert.match(r.content[0].text, /404.*older engine/);
+  assert.equal(preview.timer, null);
+  previewAnswer = null;
+  await callTool('mealkit_audio_preview', { text: 'event a' });
+  assert.notEqual(preview.timer, null);
+  previewAnswer = [409, '{"ok":false,"error":"no preview"}']; // the file was saved: the keep-alive stops by itself
+  await sleep(200);
+  assert.equal(preview.timer, null);
+  previewAnswer = null;
+});
+test('audio preview outlives a loading screen, not a closed game', async () => {
+  const file = join(dir, 'build', 'live', 'editor-1.json');
+  const info = readFileSync(file);
+  await callTool('mealkit_audio_preview', { text: 'event a' });
+  rmSync(file); // nobody answers
+  await sleep(100);
+  assert.notEqual(preview.timer, null);
+  writeFileSync(file, info);
+  const from = seen.length;
+  await sleep(100);
+  assert.ok(seen.slice(from).some((s) => s.includes('audio/preview')));
+  preview.tries = 3;
+  rmSync(file);
+  await sleep(200);
+  assert.equal(preview.timer, null);
+  writeFileSync(file, info);
 });
 test('no editor is a tool error', async () => {
   server.close();

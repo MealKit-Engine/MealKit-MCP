@@ -4,6 +4,7 @@
 // Check tools run the command lines of MkQA, MkRender, MkAudio, MkFx and MealKit Manager (built next to this folder, or under MEALKIT_TOOLS); no editor needed.
 // Project folder: --project <dir> or MEALKIT_PROJECT. The editor writes <project>/build/live/editor-<pid>.json while it runs.
 import { execFile } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -34,7 +35,8 @@ export async function findEditor(dir = projectDir) {
 async function call(method, path, params) {
   const editor = await findEditor();
   if (!editor) throw new Error(`no running MealKit editor or game found for project ${projectDir} (start it with --project, or set MEALKIT_PROJECT)`);
-  const q = new URLSearchParams(Object.entries(params || {}).filter(([, v]) => v !== undefined && v !== '')).toString();
+  const q = new URLSearchParams(Object.entries(params || {}).filter(([, v]) => v !== undefined && v !== '')
+    .map(([k, v]) => [k, Array.isArray(v) ? v.join('\n') : v])).toString(); // a list is sent one per line, also an empty one
   const url = editor.base + (/^(ui|audio)\//.test(path) ? path : 'agent/' + path) + (method === 'GET' && q ? '?' + q : '');
   const r = await fetch(url, {
     method,
@@ -240,7 +242,40 @@ async function audioPlay(a) {
   return call('POST', a.line === true ? 'audio/say' : 'audio/play', { event: a.event, ...Object.fromEntries(Object.entries(values).map(([name, value]) => ['p.' + name, value])) });
 }
 
+// An unsaved events file heard in the game. The game drops it 5 seconds after the last request, so this server repeats one until it ends
+export const preview = { session: randomBytes(8).toString('hex'), every: 1500, tries: 20, timer: null };
+function stopPreview() {
+  clearInterval(preview.timer);
+  preview.timer = null;
+}
+async function audioPreview(a) {
+  const lists = { muteEvents: a.muteEvents, soloEvents: a.soloEvents, muteBuses: a.muteBuses, soloBuses: a.soloBuses };
+  for (const [name, list] of Object.entries(lists))
+    if (list !== undefined && !(Array.isArray(list) && list.every((x) => typeof x === 'string'))) throw new Error(`${name}: give a list of names`);
+  const session = preview.session;
+  if (a.end === true) {
+    stopPreview();
+    return call('POST', 'audio/preview', { session, end: 1 });
+  }
+  if (typeof a.text !== 'string' ? Object.values(lists).every((l) => l === undefined) : !a.text.trim()) throw new Error('give text (the whole events file), a mute or solo list, or end');
+  const answer = await call('POST', 'audio/preview', { session, text: a.text, ...lists }).catch((e) => {
+    if (e.message.startsWith('404')) throw new Error('404: this game or editor has an older engine without audio/preview: save assets/sounds.events to hear changes');
+    if (e.message.startsWith('409')) stopPreview();
+    throw e;
+  });
+  if (!preview.timer) {
+    let missed = 0;
+    preview.timer = setInterval(() => call('POST', 'audio/preview', { session }).then(() => (missed = 0), (e) => {
+      // 409, 404: saved, taken over or restarted. No answer: a game that loads answers later, a closed one never does
+      if (/^40[49]:/.test(e.message) || ++missed >= preview.tries) stopPreview();
+    }), preview.every);
+    preview.timer.unref();
+  }
+  return answer;
+}
+
 const str = (d) => ({ type: 'string', description: d });
+const names = (d) => ({ type: 'array', items: { type: 'string' }, description: d + '; left out: as before, []: none' });
 const int = (d) => ({ type: 'integer', description: d });
 const tool = (name, description, method, path, props = {}) => ({ name, description, method, path, inputSchema: { type: 'object', properties: props } });
 
@@ -311,6 +346,9 @@ export const tools = [
     { event: str('event name'), param: str('the event\'s parameter, e.g. speed'), value: { type: ['number', 'string'], description: 'value of param: a number or one of its state names' },
       params: { type: 'object', additionalProperties: { type: ['number', 'string'] }, description: 'several parameters at once, e.g. {"surface": "wood", "speed": 3}' },
       line: { type: 'boolean', description: 'say it as a dialogue line: it waits for the line playing now' } }, audioPlay),
+  local('mealkit_audio_preview', 'Hear an unsaved assets/sounds.events in the running game (or editor): the whole file as text. Nothing is written, and errors in it change nothing (400). It stays until end, until the file on disk changes, or until another tool previews (409). Then try events with mealkit_audio_play.',
+    { text: str('the whole events file, not a part of it'), end: { type: 'boolean', description: 'go back to the file on disk' },
+      muteEvents: names('events not heard'), soloEvents: names('only these events are heard'), muteBuses: names('buses not heard'), soloBuses: names('only these buses are heard') }, audioPreview),
   local('mealkit_check_audio', 'Compare each sound event\'s rendered loudness with the project\'s golden files (MkAudio). Writes nothing to the project.',
     { event: str('only this event') }, (a) => audioGolden(a.event)),
 ];
