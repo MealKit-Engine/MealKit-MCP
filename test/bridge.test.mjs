@@ -11,6 +11,7 @@ process.env.MEALKIT_PROJECT = dir;
 const { handle, tools, findEditor, runner, preview } = await import('../server.mjs');
 
 const seen = [];
+let stateAnswer = null; // JSON for GET audio/state
 let previewAnswer = null; // [status, body] instead of the usual answer
 let mixAnswer = null; // the same for audio/snapshot, audio/output and audio/music
 const server = http.createServer((req, res) => {
@@ -23,6 +24,7 @@ const server = http.createServer((req, res) => {
       res.statusCode = 404;
       return res.end('{"ok":false,"error":"no event \'nope\' (saved?)"}');
     }
+    if (/\/audio\/state(\?|$)/.test(req.url) && stateAnswer) return res.end(stateAnswer);
     if (req.url.endsWith('/audio/preview') && previewAnswer) {
       res.statusCode = previewAnswer[0];
       return res.end(previewAnswer[1]);
@@ -76,6 +78,21 @@ test('audio state asks the audio service, not agent/', async () => {
   assert.equal(seen.at(-1), 'GET /tok/audio/state?since=0 ');
   await callTool('mealkit_audio_state', { since: 57, notices: 0 });
   assert.equal(seen.at(-1), 'GET /tok/audio/state?since=57&notices=0 ');
+});
+test('audio state passes rooms and portals through', async () => {
+  const portal = { name: 'door', open: 1, a: 'hall', b: 'cellar' };
+  stateAnswer = JSON.stringify({
+    voices: [{ event: 'hum', listener: 0, blocked: 0.4, room: 'cellar', path: 'portal' }],
+    spatial: { rays: 5, rooms: ['hall', 'cellar'], portals: [portal], spatializer: '', channels: 2 },
+  });
+  let r = await callTool('mealkit_audio_state', {});
+  assert.equal(r.isError, undefined);
+  for (const part of ['"path"', '"portal"', '"blocked"', '"rooms"', '"cellar"', '"channels"']) assert.ok(r.content[0].text.includes(part), part);
+  stateAnswer = '{"voices":[{"event":"hum","occlusion":1}],"spatial":{"rays":4}}'; // an engine before mkaudio 0.15.0
+  r = await callTool('mealkit_audio_state', {});
+  assert.equal(r.isError, undefined);
+  assert.ok(r.content[0].text.includes('"hum"') && !r.content[0].text.includes('rooms'));
+  stateAnswer = null;
 });
 test('audio play posts the event, its parameter, or a line', async () => {
   await callTool('mealkit_audio_play', { event: 'jump' });
