@@ -356,7 +356,7 @@ test('manager list and unknown effect', async () => {
   const runs = [];
   runner.run = async (name, args) => (runs.push([name, ...args]), { code: 0, output: 'engine: x' });
   await callTool('mealkit_manager_list', {});
-  assert.deepEqual(runs.at(-1), ['MealKit-Manager', '--list']);
+  assert.deepEqual(runs.at(-1), ['MkManager', '--list']);
   const r = await callTool('mealkit_effect_preview', { effect: 'nope' });
   assert.equal(r.isError, true);
 });

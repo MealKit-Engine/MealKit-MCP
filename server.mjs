@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // MealKit MCP bridge: a stdio MCP server (JSON-RPC 2.0, newline-delimited) that forwards tool calls to the running editor's live
 // service agent/ (docs/DECISIONS.md 2026-12-10). Reads, runs and sets tuning in memory (never saves). No dependencies (Node 18+).
-// Check tools run the command lines of MkQA, MkRender, MkAudio, MkFx and MealKit Manager (built next to this folder, or under MEALKIT_TOOLS); no editor needed.
+// Check tools run the command lines of MkQA, MkRender, MkAudio, MkFx and MkManager (built next to this folder, or under MEALKIT_TOOLS); no editor needed.
 // Project folder: --project <dir> or MEALKIT_PROJECT. The editor writes <project>/build/live/editor-<pid>.json while it runs.
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -34,7 +34,7 @@ export async function findEditor(dir = projectDir) {
 
 async function call(method, path, params) {
   const editor = await findEditor();
-  if (!editor) throw new Error(`no running MealKit editor or game found for project ${projectDir} (start it with --project, or set MEALKIT_PROJECT)`);
+  if (!editor) throw new Error(`no running MkEditor or game found for project ${projectDir} (start it with --project, or set MEALKIT_PROJECT)`);
   const q = new URLSearchParams(Object.entries(params || {}).filter(([, v]) => v !== undefined && v !== '')
     .map(([k, v]) => [k, Array.isArray(v) ? v.join('\n') : v])).toString(); // a list is sent one per line, also an empty one
   const url = editor.base + (/^(ui|audio)\//.test(path) ? path : 'agent/' + path) + (method === 'GET' && q ? '?' + q : '');
@@ -54,9 +54,8 @@ const toolsDir = process.env.MEALKIT_TOOLS || join(dirname(fileURLToPath(import.
 // Runs one suite tool and returns { code, output }; tests replace runner.run
 export const runner = {
   run(name, args) {
-    const exeName = name === 'MealKit-Manager' ? 'MealKitManager' : name;
     const os = { win32: 'windows', darwin: 'macos' }[process.platform] || 'linux';
-    const exe = join(toolsDir, name, 'build', os, 'bin', exeName + (process.platform === 'win32' ? '.exe' : ''));
+    const exe = join(toolsDir, name, 'build', os, 'bin', name + (process.platform === 'win32' ? '.exe' : ''));
     if (!existsSync(exe)) return Promise.reject(new Error(`${name} is not built: ${exe}`));
     return new Promise((done, fail) => {
       execFile(exe, args, { cwd: dirname(exe), timeout: 600000, maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
@@ -410,9 +409,9 @@ export const tools = [
       shots_file: str('instead of scene: file of "name scene x y z yaw pitch [lighting]" lines, relative to the project') }, render),
   local('mealkit_bake_probes', 'Bake a scene\'s reflection probes with MkRender. WRITES assets/probes/*.mkprobe in the project: only when the user asks. Needs a desktop session.',
     { scene: str('scene relative to assets/') }, (a) => bakeProbes(a.scene)),
-  local('mealkit_manager_list', 'Engines, projects and installed tools that MealKit Manager knows.', {}, () => runTool('MealKit-Manager', ['--list'])),
+  local('mealkit_manager_list', 'Engines, projects and installed tools that MkManager knows.', {}, () => runTool('MkManager', ['--list'])),
   local('mealkit_releases', 'Engine releases in the release index (needs MEALKIT_RELEASE_INDEX). Installs nothing.', {},
-    () => runTool('MealKit-Manager', ['--releases'])),
+    () => runTool('MkManager', ['--releases'])),
   tool('mealkit_ui_screens', 'Open UI screens and their view models, from the running game (or the editor while playing).', 'GET', 'ui/screens'),
   tool('mealkit_ui_values', 'Current view model values of one open UI screen.', 'GET', 'ui/values', { screen: str('screen path from mealkit_ui_screens, e.g. ui/hud.ui') }),
   local('mealkit_audio_state', 'What the sound of the running game (or editor) is doing: voices, buses, music, dialogue lines (with dialogue, speaker and how far the mouth is open), subtitles, the language of the voices, banks in memory (with progress while one loads in the background), and the last sounds it dropped with the reason (cooldown, voice limit, missing clip...). A voice has the clip it plays (synth:<id>: a sound made without a file), how much walls block it, and in scenes with rooms its room and whether it comes through a portal; under spatial, a portal with the same room as a and b does nothing, and roomBoxes, portals and listeners have places (y is up, yaw in radians) for a map. To follow the drops, pass the dropSeq of the last answer as since; a dropSeq smaller than that means the audio was started again: ask once without since. With notices it also tells what sounds and music did: started, ended and why, markers, beats, bars. Pass 0 first, which starts the recording, then the noticeSeq of the last answer; it stops 5 seconds after the last such call. With cpu it measures what the audio thread and the effects of each bus cost: cpu.load is 1 when it is just in time; call it again after a second for real numbers.', {
