@@ -2,9 +2,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { rmSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { copyFileSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const dir = mkdtempSync(join(tmpdir(), 'mkmcp-'));
 process.env.MEALKIT_PROJECT = dir;
@@ -385,4 +387,21 @@ test('mealkit_build goes through the wrapper', async () => {
       assert.deepEqual(seenArgs.slice(-4), ['-Repo', 'MealKit', '-Config', 'Editor']);
     }
   } finally { runner.command = saved; }
+});
+
+// Starts a copy of the server as a program and pings it
+function ping(script) {
+  const r = spawnSync(process.execPath, [script], { input: '{"jsonrpc":"2.0","id":1,"method":"ping"}\n', encoding: 'utf8', timeout: 20000 });
+  return r.stdout.trim();
+}
+test('starts from a folder with spaces, other letters and through a link', (t) => {
+  const pong = '{"jsonrpc":"2.0","id":1,"result":{}}';
+  const folder = join(dir, 'my tools 도구 #1');
+  mkdirSync(folder);
+  const copy = join(folder, 'server.mjs');
+  copyFileSync(fileURLToPath(new URL('../server.mjs', import.meta.url)), copy);
+  assert.equal(ping(copy), pong);
+  const link = join(dir, 'link.mjs');
+  try { symlinkSync(copy, link); } catch { t.diagnostic('no right to make links here'); return; } // Windows without developer mode
+  assert.equal(ping(link), pong);
 });

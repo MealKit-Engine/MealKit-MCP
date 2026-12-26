@@ -5,7 +5,7 @@
 // Project folder: --project <dir> or MEALKIT_PROJECT. The editor writes <project>/build/live/editor-<pid>.json while it runs.
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -469,7 +469,13 @@ export async function handle(msg) {
   }
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+// Started as a program, not imported by the tests. Compared as real paths: the module's URL is percent-encoded (spaces, Korean), has
+// another shape on Windows and has symbolic links resolved
+function isMain() {
+  try { return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)); } catch { return false; }
+}
+
+if (isMain()) {
   const rl = createInterface({ input: process.stdin });
   rl.on('line', async (line) => {
     if (!line.trim()) return;
