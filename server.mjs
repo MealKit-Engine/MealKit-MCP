@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // MealKit MCP bridge: a stdio MCP server (JSON-RPC 2.0, newline-delimited) that forwards tool calls to the running editor's live
 // service agent/ (docs/DECISIONS.md 2026-12-10). Reads, runs and sets tuning in memory (never saves). No dependencies (Node 18+).
-// Check tools run the command lines of MkQA, MkRender, MkAudio, MkFx and MkManager (built next to this folder, or under MEALKIT_TOOLS); no editor needed.
+// Check tools run the command lines of MkQA, MkRender, MkAudio, MkFx and MkManager (built or installed next to this folder, or under MEALKIT_TOOLS);
+// no editor needed.
 // Project folder: --project <dir> or MEALKIT_PROJECT. The editor writes <project>/build/live/editor-<pid>.json while it runs.
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -51,12 +52,21 @@ async function call(method, path, params) {
 
 const toolsDir = process.env.MEALKIT_TOOLS || join(dirname(fileURLToPath(import.meta.url)), '..');
 
+// A suite tool's program: built in its repository beside this one, or installed by MkManager (<user folder>/tools/<name>; the Manager itself is in
+// <user folder>/manager). null: neither
+export function findTool(name, dir = toolsDir) {
+  const os = { win32: 'windows', darwin: 'macos' }[process.platform] || 'linux';
+  const exe = name + (process.platform === 'win32' ? '.exe' : '');
+  const places = [join(dir, name, 'build', os, 'bin', exe), join(dir, name, exe)];
+  if (name === 'MkManager') places.push(join(dir, '..', 'manager', exe));
+  return places.find((p) => { try { return statSync(p).isFile(); } catch { return false; } }) || null;
+}
+
 // Runs one suite tool and returns { code, output }; tests replace runner.run
 export const runner = {
   run(name, args) {
-    const os = { win32: 'windows', darwin: 'macos' }[process.platform] || 'linux';
-    const exe = join(toolsDir, name, 'build', os, 'bin', name + (process.platform === 'win32' ? '.exe' : ''));
-    if (!existsSync(exe)) return Promise.reject(new Error(`${name} is not built: ${exe}`));
+    const exe = findTool(name);
+    if (!exe) return Promise.reject(new Error(`${name} is not here: install it with MkManager, or build it in ${join(toolsDir, name)}`));
     return new Promise((done, fail) => {
       execFile(exe, args, { cwd: dirname(exe), timeout: 600000, maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
         if (err && typeof err.code !== 'number') return fail(new Error(`${name}: ${err.killed ? 'timed out' : err.message}\n${stdout}${stderr}`));
@@ -448,11 +458,16 @@ export const tools = [
     }),
 ];
 
+// The version line of the manifest beside this file is the one place that has it
+function version() {
+  try { return /^version\s+(\S+)/m.exec(readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'mealkit-tool.txt'), 'utf8'))?.[1] || '0'; } catch { return '0'; }
+}
+
 export async function handle(msg) {
   const { id, method, params } = msg;
   switch (method) {
     case 'initialize':
-      return { protocolVersion: params?.protocolVersion || '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'mealkit', version: '0.1.0' } };
+      return { protocolVersion: params?.protocolVersion || '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'mealkit', version: version() } };
     case 'ping': return {};
     case 'tools/list':
       return { tools: tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })) };
