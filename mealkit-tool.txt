@@ -1,0 +1,10 @@
+# MealKit tool manifest (MealKit-Contract docs/CONTRACT.md "Tool manifest"): MkManager installs this folder and shows the command an AI client starts
+@format tool 1
+name MealKit-MCP
+exe server.mjs
+version 0.2.0
+protocol 1
+kind mcp
+runtime node
+summary Lets AI agents read, run and check your project (needs Node.js 18 or newer)
+icon ai

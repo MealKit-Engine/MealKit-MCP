@@ -3,14 +3,14 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const dir = mkdtempSync(join(tmpdir(), 'mkmcp-'));
 process.env.MEALKIT_PROJECT = dir;
-const { handle, tools, findEditor, runner, preview } = await import('../server.mjs');
+const { handle, tools, findEditor, findTool, runner, preview } = await import('../server.mjs');
 
 const seen = [];
 let stateAnswer = null; // JSON for GET audio/state
@@ -404,4 +404,35 @@ test('starts from a folder with spaces, other letters and through a link', (t) =
   const link = join(dir, 'link.mjs');
   try { symlinkSync(copy, link); } catch { t.diagnostic('no right to make links here'); return; } // Windows without developer mode
   assert.equal(ping(link), pong);
+});
+
+// What MkManager installs: the staged folder under <user folder>/tools, with the other tools beside it
+test('the package starts, has its version and finds installed tools', (t) => {
+  const user = mkdtempSync(join(tmpdir(), 'mkmcp user '));
+  t.after(() => rmSync(user, { recursive: true, force: true }));
+  const folder = join(user, 'tools', 'MealKit-MCP');
+  const stage = fileURLToPath(new URL('../scripts/stage.mjs', import.meta.url));
+  assert.equal(spawnSync(process.execPath, [stage, folder], { encoding: 'utf8' }).status, 0);
+  assert.equal(spawnSync(process.execPath, [stage, folder], { encoding: 'utf8' }).status, 1); // not over something else
+
+  const manifest = Object.fromEntries(readFileSync(join(folder, 'mealkit-tool.txt'), 'utf8').split(/\r?\n/).filter((l) => /^[a-z]/.test(l)).map((l) => [l.split(' ')[0], l.slice(l.indexOf(' ') + 1)]));
+  assert.equal(manifest.kind, 'mcp');
+  assert.equal(manifest.runtime, 'node');
+  assert.match(manifest.version, /^\d+\.\d+\.\d+$/); // package_tool.ps1 takes no other
+  assert.ok(existsSync(join(folder, manifest.exe)));
+  const r = spawnSync(process.execPath, [join(folder, manifest.exe), '--project', user], { input: '{"jsonrpc":"2.0","id":1,"method":"initialize"}\n', encoding: 'utf8' });
+  assert.deepEqual(JSON.parse(r.stdout).result.serverInfo, { name: 'mealkit', version: manifest.version });
+
+  const exe = (name) => name + (process.platform === 'win32' ? '.exe' : '');
+  const os = { win32: 'windows', darwin: 'macos' }[process.platform] || 'linux';
+  const put = (...path) => { mkdirSync(join(user, ...path.slice(0, -1)), { recursive: true }); writeFileSync(join(user, ...path), ''); return join(user, ...path); };
+  const root = join(user, 'tools');
+  assert.equal(findTool('MkQA', root), null);
+  const installed = put('tools', 'MkQA', exe('MkQA'));
+  assert.equal(findTool('MkQA', root), installed);
+  const built = put('tools', 'MkQA', 'build', os, 'bin', exe('MkQA'));
+  assert.equal(findTool('MkQA', root), built); // the one that was built here goes first
+  assert.equal(findTool('MkManager', root), null);
+  const manager = put('manager', exe('MkManager'));
+  assert.equal(findTool('MkManager', root), manager);
 });
