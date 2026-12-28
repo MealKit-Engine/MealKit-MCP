@@ -352,6 +352,82 @@ test('render writes a shot line and runs MkRender', async () => {
   assert.deepEqual(runs.at(-1), ['MkRender', '--project', dir, '--render-golden', join(out, 'shot.txt'), out]);
   assert.equal(readFileSync(join(out, 'shot.txt'), 'utf8'), 'a_b scenes/a.scene 1 2 3 0 0\n');
 });
+// Files changed through the tools: a stand-in for their --write, which checks nothing and keeps one step for undo
+test('project files are listed, read and changed through the tool each belongs to', async () => {
+  const saved = runner.write;
+  const assets = join(dir, 'assets');
+  const put = (name, text) => { mkdirSync(join(assets, ...name.split('/').slice(0, -1)), { recursive: true }); writeFileSync(join(assets, ...name.split('/')), text); };
+  put('scenes/w.scene', '\uFEFFone\r\ntwo\r\ntwo\r\n');
+  put('tables/w.table', 'row a\n');
+  put('notes.txt', 'x');
+  const runs = [];
+  runner.write = async (tool, file, args) => {
+    const value = (name) => args[args.indexOf(name) + 1];
+    runs.push({ tool, file, args, from: args.includes('--from') ? readFileSync(value('--from'), 'utf8') : null, base: args.includes('--base') ? readFileSync(value('--base'), 'utf8') : null, temp: value('--from') });
+    return runs.length === 5 ? { code: 1, output: 'WRITE FAIL x' } : { code: 0, output: 'WRITE ok' };
+  };
+  const text = async (name, args) => { const r = await callTool(name, args); return (r.isError ? 'error ' : '') + r.content[0].text; };
+  try {
+    const list = await text('mealkit_assets', {});
+    assert.match(list, /scenes\/w\.scene \(/);
+    assert.match(list, /tables\/w\.table/);
+    assert.doesNotMatch(list, /notes/);
+    assert.doesNotMatch(await text('mealkit_assets', { kind: 'tables' }), /scene/);
+    assert.match(await text('mealkit_assets', { kind: 'x' }), /^error kind/);
+
+    const read = await text('mealkit_asset_read', { file: 'scenes/w.scene' });
+    const base = /base ([0-9a-f]+),/.exec(read)[1];
+    assert.equal(read.slice(read.indexOf('\n') + 1), 'one\ntwo\ntwo');
+    assert.match(await text('mealkit_asset_read', { file: 'scenes/w.scene', from: 2, lines: 1 }), /lines 2 to 2 of 3\ntwo$/);
+    for (const file of ['../w.scene', 'notes.txt', undefined, 'scenes/none.scene']) assert.match(await text('mealkit_asset_read', { file }), /^error /);
+
+    const edit = (args) => text('mealkit_asset_edit', { file: 'scenes/w.scene', ...args });
+    assert.match(await edit({ edits: [{ old: 'one\ntwo', new: '$&' }] }), /Nothing is written yet/); // a preview; new is taken as it is
+    assert.deepEqual([runs[0].tool, runs[0].file, runs[0].from, runs[0].base], ['MkRender', 'scenes/w.scene', '$&\ntwo\n', 'one\ntwo\ntwo\n']);
+    assert.ok(runs[0].args.includes('--dry-run'));
+    assert.ok(!existsSync(runs[0].temp)); // cleaned up
+    const wrote = await edit({ edits: [{ old: 'one', new: 'two' }, { old: 'two', new: '2', all: true }], write: true, base });
+    assert.match(wrote, /WRITE ok\nbase [0-9a-f]+$/);
+    assert.equal(runs[1].from, '2\n2\n2\n');
+    assert.ok(!runs[1].args.includes('--dry-run'));
+    await edit({ text: 'all\r\n', base, write: true });
+    assert.equal(runs[2].from, 'all\n');
+    await text('mealkit_asset_edit', { file: 'tables/new.table', text: 'row b\n', write: true });
+    assert.deepEqual([runs[3].tool, runs[3].base], ['MkEditor', null]);
+    assert.match(await edit({ edits: [{ old: 'one', new: '1' }] }), /^error WRITE FAIL/);
+    assert.equal(runs.length, 5);
+    for (const args of [{}, { edits: [] }, { edits: [{ old: 'two', new: 'x' }] }, { edits: [{ old: 'three', new: 'x' }] }, { edits: [{ old: '', new: 'x' }] }, { text: 'x' }, { text: 'x', base: 'old' },
+      { edits: [{ old: 'one', new: 'x' }], base: 'old' }, { edits: [{ old: 'one', new: 'x' }], text: 'x' }]) assert.match(await edit(args), /^error /);
+    assert.match(await text('mealkit_asset_edit', { file: 'tables/none.table', edits: [{ old: 'a', new: 'b' }] }), /^error /);
+    assert.equal(runs.length, 5); // none of them got as far as the tool
+
+    await text('mealkit_asset_undo', { file: 'scenes/w.scene' });
+    assert.deepEqual(runs[5].args, ['--undo-write', 'scenes/w.scene', '--project', dir]);
+    await text('mealkit_asset_undo', { file: 'tables/w.table', preview: true });
+    assert.deepEqual([runs[6].tool, runs[6].args.at(-1)], ['MkEditor', '--dry-run']);
+  } finally { runner.write = saved; }
+});
+test('an editor or tool without --write is not started with it', async () => {
+  const saved = runner.command;
+  const exe = join(dir, 'engine', 'build', { win32: 'windows', darwin: 'macos' }[process.platform] || 'linux', 'Editor', 'bin', 'MkEditor' + (process.platform === 'win32' ? '.exe' : ''));
+  mkdirSync(join(exe, '..'), { recursive: true });
+  writeFileSync(exe, '');
+  writeFileSync(join(dir, 'mealkit.project'), 'name one\nengine engine\n');
+  const runs = [];
+  let output = 'Usage: MkEditor';
+  runner.command = async (file, args) => (runs.push([file, ...args]), { code: 1, output });
+  try {
+    let r = await callTool('mealkit_asset_undo', { file: 'tables/w.table' });
+    assert.match(r.content[0].text, /upgrade the engine/);
+    assert.deepEqual(runs.at(-1), [exe, '--undo-write', 'tables/w.table', '--project', dir]);
+    output = '[INFO] log\nWRITE FAIL tables/w.table: no';
+    r = await callTool('mealkit_asset_undo', { file: 'tables/w.table' });
+    assert.equal(r.content[0].text, 'WRITE FAIL tables/w.table: no');
+  } finally {
+    runner.command = saved;
+    rmSync(join(dir, 'mealkit.project'));
+  }
+});
 test('manager list and unknown effect', async () => {
   const runs = [];
   runner.run = async (name, args) => (runs.push([name, ...args]), { code: 0, output: 'engine: x' });

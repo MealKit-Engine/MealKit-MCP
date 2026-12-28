@@ -2,9 +2,9 @@
 @format tool 1
 name MealKit-MCP
 exe server.mjs
-version 0.2.0
+version 0.3.0
 protocol 1
 kind mcp
 runtime node
-summary Lets AI agents read, run and check your project (needs Node.js 18 or newer)
+summary Lets AI agents read, run, check and change your project (needs Node.js 18 or newer)
 icon ai
