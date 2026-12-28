@@ -2,20 +2,25 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { deflateSync } from 'node:zlib';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const dir = mkdtempSync(join(tmpdir(), 'mkmcp-'));
 process.env.MEALKIT_PROJECT = dir;
-const { handle, tools, findEditor, findTool, runner, preview } = await import('../server.mjs');
+const { handle, tools, findEditor, findTool, runner, preview, captureWait } = await import('../server.mjs');
+const { runProgram, duringCall, progressOf, beat } = await import('../process.mjs');
+const { decodePng, encodePng, shrink, longestSide } = await import('../picture.mjs');
+const { readPage } = await import('../docs.mjs');
 
 const seen = [];
 let stateAnswer = null; // JSON for GET audio/state
 let previewAnswer = null; // [status, body] instead of the usual answer
 let mixAnswer = null; // the same for audio/snapshot, audio/output and audio/music
+let captured = null; // what POST agent/capture does before it answers with its path
 let recordAnswer = null; // (url) => [status, body] for audio/record, audio/record/data and audio/profile
 const server = http.createServer((req, res) => {
   let body = '';
@@ -41,6 +46,7 @@ const server = http.createServer((req, res) => {
       res.statusCode = status;
       return res.end(text);
     }
+    if (req.url.endsWith('/agent/capture') && captured) return res.end(JSON.stringify({ ok: true, path: captured() }));
     res.end(req.url.endsWith('/api/hello') ? '{"protocol":1}' : '{"ok":true}');
   });
 });
@@ -65,6 +71,92 @@ test('GET passes query', async () => {
 test('POST sends form body', async () => {
   await handle({ id: 3, method: 'tools/call', params: { name: 'mealkit_capture', arguments: { name: 'x1' } } });
   assert.ok(seen.some((s) => s === 'POST /tok/agent/capture name=x1'));
+});
+// A picture with a red left half, and soft colors on the right
+function picture(width, height, channels = 3) {
+  const pixels = Buffer.alloc(width * height * channels, 255);
+  for (let y = 0; y < height; ++y) for (let x = 0; x < width; ++x) pixels.set(x < width / 2 ? [255, 0, 0] : [x & 255, y & 255, 9], (y * width + x) * channels);
+  return { width, height, channels, pixels };
+}
+const imageOf = (r) => r.content.filter((c) => c.type === 'image');
+test('PNGs are read, made smaller and written', () => {
+  for (const channels of [3, 4]) {
+    const image = picture(301, 40, channels);
+    const again = decodePng(encodePng(image));
+    assert.deepEqual([again.width, again.height, again.channels], [301, 40, channels]);
+    assert.ok(again.pixels.equals(image.pixels));
+    const small = shrink(image, 100);
+    assert.deepEqual([small.width, small.height], [100, 13]);
+    assert.deepEqual([...small.pixels.subarray(0, 3)], [255, 0, 0]);
+  }
+  // Every filter a writer may use: one line each of None, Sub, Up, Average and Paeth, made by hand
+  const rows = [[0, 10, 20, 30], [1, 10, 10, 10], [2, 1, 1, 1], [3, 1, 1, 1], [4, 1, 1, 1]];
+  const file = encodePng({ width: 3, height: 5, channels: 1, pixels: Buffer.alloc(15) });
+  const data = deflateSync(Buffer.from(rows.flat())), at = file.indexOf('IDAT');
+  const size = Buffer.alloc(4);
+  size.writeUInt32BE(data.length);
+  const image = decodePng(Buffer.concat([file.subarray(0, at - 4), size, Buffer.from('IDAT'), data, Buffer.alloc(4), file.subarray(at + 8 + file.readUInt32BE(at - 4))]));
+  assert.deepEqual([...image.pixels], [10, 20, 30, 10, 20, 30, 11, 21, 31, 6, 14, 23, 7, 15, 24]);
+  assert.equal(decodePng(Buffer.from('no picture')), null);
+});
+test('capture answers with the picture, once it is written', async () => {
+  const path = join(dir, 'build', 'agent', 'shot.png');
+  mkdirSync(join(path, '..'), { recursive: true });
+  writeFileSync(path, encodePng(picture(8, 8))); // of the last time: not this one
+  const next = encodePng(picture(longestSide * 2, 200));
+  try {
+    captured = () => {
+      setTimeout(() => writeFileSync(path, next.subarray(0, 60)), 20); // half of it first
+      setTimeout(() => writeFileSync(path, next), 120);
+      return path;
+    };
+    let r = await callTool('mealkit_capture', { name: 'shot' });
+    assert.equal(imageOf(r)[0].mimeType, 'image/png');
+    const seenImage = decodePng(Buffer.from(imageOf(r)[0].data, 'base64'));
+    assert.deepEqual([seenImage.width, seenImage.height], [longestSide, 100]);
+    assert.match(r.content[0].text, /shot\.png/);
+    captured = () => path;
+    r = await callTool('mealkit_capture', { name: 'shot', image: false });
+    assert.equal(r.content.length, 1);
+    captureWait.most = 100;
+    r = await callTool('mealkit_capture', { name: 'shot' }); // nothing new comes
+    assert.equal(imageOf(r).length, 0);
+    assert.match(r.content[0].text, /No picture after/);
+  } finally { captured = null; captureWait.most = 3000; }
+});
+test('every tool says what it does and what it needs', async () => {
+  for (const t of (await handle({ id: 1, method: 'tools/list' })).tools) {
+    assert.equal(typeof t.annotations.readOnlyHint, 'boolean', t.name);
+    assert.ok(t.annotations.readOnlyHint || typeof t.annotations.destructiveHint === 'boolean', t.name);
+    for (const n of t.inputSchema.required || []) assert.ok(t.inputSchema.properties[n], `${t.name} ${n}`);
+    assert.ok(!Object.keys(t.inputSchema.properties).some((n) => n.endsWith('!')), t.name);
+    if (/WRITES the project file|not saved|NOT saved/.test(t.description)) assert.equal(t.annotations.destructiveHint, true, t.name);
+  }
+  const text = async (name, args) => { const r = await callTool(name, args); assert.equal(r.isError, true, name); return r.content[0].text; };
+  const before = seen.length;
+  assert.match(await text('mealkit_tuning_set', { path: 'a' }), /^value: missing/);
+  assert.match(await text('mealkit_world_state', { field: 'a' }), /no argument "field", it has: path/);
+  assert.match(await text('mealkit_log', { lines: 'many' }), /^lines: give integer/);
+  assert.match(await text('mealkit_assets', { kind: 'cars' }), /^kind: scenes, prefabs/);
+  assert.equal(seen.length, before);
+});
+test('both ways to open: initialize, and a version in every request', async () => {
+  const old = await handle({ id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } });
+  assert.equal(old.protocolVersion, '2025-06-18');
+  assert.ok(old.capabilities.resources && old.instructions);
+  assert.equal((await handle({ id: 1, method: 'initialize', params: { protocolVersion: '2999-01-01' } })).protocolVersion, '2025-11-25');
+  const meta = (v, more = { 'io.modelcontextprotocol/clientCapabilities': {} }) => ({ _meta: { 'io.modelcontextprotocol/protocolVersion': v, ...more } });
+  const found = await handle({ id: 2, method: 'server/discover', params: meta('2026-07-28') });
+  assert.ok(found.supportedVersions.includes('2026-07-28') && found.resultType === 'complete' && found.cacheScope);
+  assert.equal(found._meta['io.modelcontextprotocol/serverInfo'].name, 'mealkit');
+  const list = await handle({ id: 3, method: 'tools/list', params: meta('2026-07-28') });
+  assert.ok(list.tools.length && Number.isInteger(list.ttlMs));
+  assert.equal((await handle({ id: 3, method: 'tools/list' })).ttlMs, undefined);
+  assert.equal((await handle({ id: 4, method: 'tools/call', params: { name: 'mealkit_project', ...meta('2026-07-28') } })).resultType, 'complete');
+  await assert.rejects(handle({ id: 5, method: 'tools/list', params: meta('1900-01-01') }), (e) => e.code === -32022 && e.data.requested === '1900-01-01' && e.data.supported.includes('2026-07-28'));
+  await assert.rejects(handle({ id: 6, method: 'tools/list', params: meta('2026-07-28', {}) }), { code: -32602 });
+  await assert.rejects(handle({ id: 7, method: 'nothing' }), { code: -32601 });
+  assert.equal(await handle({ method: 'notifications/initialized' }), undefined);
 });
 test('tuning_set posts a form', async () => {
   await handle({ id: 4, method: 'tools/call', params: { name: 'mealkit_tuning_set', arguments: { path: 'move.speed', value: '9' } } });
@@ -500,6 +592,172 @@ test('mealkit_build goes through the wrapper', async () => {
   } finally { runner.command = saved; }
 });
 
+// The manual and the code index, made up
+function madeUpDocs(root) {
+  const put = (name, text) => { mkdirSync(join(root, name, '..'), { recursive: true }); writeFileSync(join(root, name), text); };
+  put('docs/ENGINE_VERSION', '0.9\n');
+  put('docs/LICENSE.md', '# License\n');
+  put('docs/README.md', '# About this repository\nrespawn\n');
+  put('docs/manual/rules.md', '# Rules\nIntro.\n\n## Respawn\nA player comes back after the **respawn delay**.\n\n```\n## respawn is no heading here\n```\n\n### Where\nAt a spawn point.\n\n## Scoring\nPoints for a respawn.\n');
+  put('docs/engine_dev/internals/net.md', '# Net\nLockstep.\n');
+  put('engine/engine/core/core/API.txt', '# API index: core\n# Basics\n\n+core/Log.h:12 void warn(const char* text)  // Says it in the log\n');
+  put('engine/modules/net/API.txt', '# API index: module net 0.1\n# Lockstep\n\n net/Session.h:30 bool Session::respawn(int slot)  // Puts a player back\n');
+  put('mealkit.project', 'name docs\nengine engine\n');
+  return root;
+}
+test('the manual and the code index are resources, searched and read', async () => {
+  const root = madeUpDocs(mkdtempSync(join(tmpdir(), 'mkmcp-docs-')));
+  process.env.MEALKIT_DOCS = join(root, 'docs');
+  await callTool('mealkit_project', { path: root });
+  const text = async (name, args) => { const r = await callTool(name, args); return (r.isError ? 'error ' : '') + r.content[0].text; };
+  try {
+    const { resources } = await handle({ id: 1, method: 'resources/list' });
+    assert.deepEqual(resources.map((r) => r.uri), ['mealkit://manual/manual/rules', 'mealkit://manual/engine_dev/internals/net', 'mealkit://api/core', 'mealkit://api/net']);
+    assert.equal(resources[0].title, 'Rules');
+    const { contents } = await handle({ id: 2, method: 'resources/read', params: { uri: 'mealkit://api/net' } });
+    assert.match(contents[0].text, /Session::respawn/);
+    for (const uri of ['mealkit://manual/../../mealkit.project', 'mealkit://api/none', undefined]) await assert.rejects(handle({ id: 3, method: 'resources/read', params: { uri } }), { code: -32602 });
+
+    const found = await text('mealkit_docs_search', { query: 'respawn delay' });
+    assert.match(found, /manual\/rules, line 4: Respawn\n {4}A player comes back/);
+    assert.match(found, /mealkit:\/\/api\/net: net\/Session\.h:30 bool Session::respawn/);
+    assert.ok(!found.includes('About this repository'));
+    assert.ok(!(await text('mealkit_docs_search', { query: 'respawn', in: 'manual' })).includes('api/net'));
+    assert.match(await text('mealkit_docs_search', { query: 'zeppelin' }), /^nothing about/);
+    assert.match(await text('mealkit_docs_read', { page: 'rules', section: 'respawn' }), /lines 4 to 13 of 15\n## Respawn[^]*At a spawn point\.\n$/);
+    assert.match(await text('mealkit_docs_read', { page: 'rules', section: 'Lives' }), /^error no section[^]*Respawn\n {4}Where/);
+    assert.match(await text('mealkit_docs_read', { page: 'api/net', from: 4 }), /lines 4 to 4 of 4\n net/);
+    assert.match(await text('mealkit_docs_read', {}), /mealkit:\/\/api\/core/);
+    assert.match(await text('mealkit_docs_read', { page: 'cars' }), /^error no page/);
+  } finally {
+    delete process.env.MEALKIT_DOCS;
+    await callTool('mealkit_project', { path: dir });
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+test('a long page is read in parts', () => {
+  const page = { uri: 'mealkit://manual/x', text: () => Array.from({ length: 900 }, (_, i) => `${i + 1} ${'x'.repeat(96)}`).join('\n') };
+  const first = readPage(page, {});
+  const next = Number(/go on with from (\d+)/.exec(first)[1]);
+  assert.ok(next > 300 && next < 500 && readPage(page, { from: next }).includes(`\n${next} xxx`));
+});
+
+test('scenarios are written by MkQA, in tests/', async () => {
+  const saved = runner.write, runs = [];
+  runner.write = async (tool, file, args) => (runs.push([tool, ...args]), { code: 0, output: 'WRITE ok' });
+  mkdirSync(join(dir, 'tests'), { recursive: true });
+  writeFileSync(join(dir, 'tests', 'push.scenario'), 'seed 1\ntick 5 a == 1\n');
+  const text = async (name, args) => { const r = await callTool(name, args); return (r.isError ? 'error ' : '') + r.content[0].text; };
+  try {
+    assert.match(await text('mealkit_assets', { kind: 'scenarios' }), /^tests\/push\.scenario \(\d+ bytes\)$/);
+    assert.match(await text('mealkit_asset_read', { file: 'tests/push.scenario' }), /^tests\/push\.scenario, base /);
+    await text('mealkit_asset_edit', { file: 'tests/push.scenario', edits: [{ old: 'seed 1', new: 'seed 2' }] });
+    assert.deepEqual([runs[0].slice(0, 3), runs[0].at(-1)], [['MkQA', '--write', 'push.scenario'], '--dry-run']);
+    await text('mealkit_asset_undo', { file: 'tests/push.scenario' });
+    assert.deepEqual(runs[1], ['MkQA', '--undo-write', 'push.scenario', '--project', dir]);
+    for (const file of ['push.scenario', 'tests/../../push.scenario', 'tests/a.scene/../../../x.scenario']) assert.match(await text('mealkit_asset_undo', { file }), /^error /);
+    assert.equal(runs.length, 2);
+  } finally { runner.write = saved; }
+});
+test('tests are picked, and mp_test gets its network', async () => {
+  const runs = [];
+  runner.run = async (name, args, options) => (runs.push(args.slice(3)), assert.equal(options.job, true), { code: 0, output: 'ok' });
+  await callTool('mealkit_qa_tests', { test: ['mp_test'], clients: [1, 3], lag: [0, 120], loss: [2.5], ticks: 300 });
+  assert.deepEqual(runs.at(-1), ['--mp-test', '--test', 'mp_test', '--clients', '1,3', '--lag', '0,120', '--loss', '2.5', '--ticks', '300']);
+  await callTool('mealkit_qa_tests', { tags: ['smoke', '-slow'], random: 5, seed: 7, retry: 0 });
+  assert.deepEqual(runs.at(-1), ['--tag', 'smoke,-slow', '--random', '5', '--seed', '7', '--retry', '0']);
+  for (const args of [{ test: ['a,b'] }, { test: [] }, { clients: [9] }, { loss: [101] }, { mp_test: false, lag: [1] }, { repeat: 0 }]) assert.equal((await callTool('mealkit_qa_tests', args)).isError, true, JSON.stringify(args));
+  assert.equal(runs.length, 2);
+});
+test('a report comes with the end of its log and its screenshot', async () => {
+  runner.run = async (name, args) => {
+    const folder = args.at(-1);
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, 'log.txt'), Array.from({ length: 90 }, (_, i) => `line ${i + 1}`).join('\n') + '\n');
+    writeFileSync(join(folder, 'screenshot.png'), encodePng(picture(20, 10)));
+    return { code: 0, output: `note = fell\nwrote: ${join(folder, 'log.txt')}` };
+  };
+  const r = await callTool('mealkit_qa_report', { report: '2026-01-01_10-00', log: 2 });
+  assert.equal(imageOf(r).length, 1);
+  assert.match(r.content[0].text, /^note = fell\nits files: .*screenshot\.png.*\nlog, the last 2 of 90 lines:\nline 89\nline 90$/);
+});
+test('scenario fields are searched', async () => {
+  const runs = [];
+  runner.run = async (name, args) => (runs.push(args), { code: 0, output: 'FIELDS tick 75, the solo bot plays\nslots[0].falls = 0\nslots[1].falls = 2\nphase = Playing' });
+  const r = await callTool('mealkit_scenario_fields', { file: 'tests/push.scenario', tick: '2.5s', search: 'falls 2' });
+  assert.deepEqual(runs[0], ['--fields', '--project', dir, '--file', join(dir, 'tests', 'push.scenario'), '--tick', '2.5s']);
+  assert.equal(r.content[0].text, 'FIELDS tick 75, the solo bot plays\n1 of 3 fields\nslots[1].falls = 2');
+});
+
+const node = (code, ...args) => [process.execPath, ['-e', code, ...args]];
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+test('programs say how far they are', async () => {
+  const said = [];
+  const progress = progressOf((p) => said.push(p));
+  const code = 'console.log("one\\nMKJOB progress 0 0 250 1 of 4 tests\\n[3/4] Building x");console.error("two");process.exitCode=3';
+  const r = await duringCall({ progress: progress.progress }, () => runProgram(...node(code)));
+  progress.end();
+  assert.deepEqual(r, { code: 3, output: 'one\n[3/4] Building x\ntwo' });
+  assert.deepEqual(said.map((p) => p.message), ['1 of 4 tests', 'step 3 of 4']);
+  assert.ok(said[0].progress > 0 && said[1].progress > said[0].progress && said[1].progress < said[1].total);
+  // The clock of a silent one, and numbers that only grow
+  beat.every = 10;
+  const ticks = [];
+  const silent = progressOf((p) => ticks.push(p.progress));
+  silent.progress(0.5, 'half');
+  await sleep(100);
+  silent.progress(0.2, 'back');
+  silent.end();
+  beat.every = 5000;
+  assert.ok(ticks.length > 3 && ticks.every((t, i) => !i || t > ticks[i - 1]));
+  await assert.rejects(runProgram(join(dir, 'nothing here'), []));
+  await assert.rejects(runProgram(...node('setTimeout(()=>{},60000)'), { timeout: 200 }), /timed out/);
+});
+test('a cancelled program ends with what it started', async () => {
+  const file = join(dir, 'pid.txt');
+  const parent = 'const c=require("child_process").spawn(process.execPath,["-e","setTimeout(()=>{},60000)"],{stdio:"inherit"});require("fs").writeFileSync(process.argv[1],String(c.pid));setTimeout(()=>{},60000)';
+  const cancel = new AbortController();
+  const run = duringCall({ signal: cancel.signal }, () => runProgram(...node(parent, file)));
+  while (!existsSync(file) || !readFileSync(file, 'utf8')) await sleep(20);
+  cancel.abort();
+  await assert.rejects(run, /cancelled/);
+  const pid = Number(readFileSync(file, 'utf8'));
+  for (let i = 0; i < 100 && alive(pid); ++i) await sleep(20);
+  assert.equal(alive(pid), false);
+  // One that ends by itself is asked to
+  const asked = new AbortController();
+  const watcher = 'setInterval(()=>{if(require("fs").existsSync(process.env.MKKIT_JOB)){console.log("stopped");process.exit(1)}},20)';
+  const job = duringCall({ signal: asked.signal }, () => runProgram(...node(watcher), { job: true }));
+  setTimeout(() => asked.abort(), 300);
+  await assert.rejects(job, /cancelled\nstopped/);
+});
+test('the server sends progress and answers no cancelled request', async (t) => {
+  // An MkQA that never ends: a copy of node under its name would need arguments, so a script where a script can be one
+  if (process.platform === 'win32') return t.skip('a script is no program here');
+  const root = mkdtempSync(join(tmpdir(), 'mkmcp-live-')), bin = join(root, 'MkQA');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(bin);
+  writeFileSync(join(bin, 'MkQA'), `#!${process.execPath}\nconsole.log('MKJOB progress 0 0 500 1 of 2 tests');setInterval(()=>{if(require('fs').existsSync(process.env.MKKIT_JOB))process.exit(1)},20)\n`, { mode: 0o755 });
+  const child = spawn(process.execPath, [fileURLToPath(new URL('../server.mjs', import.meta.url)), '--project', dir], { env: { ...process.env, MEALKIT_TOOLS: root } });
+  t.after(() => child.kill('SIGKILL'));
+  const got = [];
+  let rest = '';
+  child.stdout.on('data', (d) => { const lines = (rest + d).split('\n'); rest = lines.pop(); got.push(...lines.map((l) => JSON.parse(l))); });
+  const send = (m) => child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\n');
+  const until = async (test) => { for (let i = 0; i < 400 && !got.some(test); ++i) await sleep(20); return got.find(test); };
+  send({ id: 'a', method: 'tools/call', params: { name: 'mealkit_qa_tests', _meta: { progressToken: 'p' } } });
+  assert.equal((await until((m) => m.method === 'notifications/progress')).params.message, '1 of 2 tests');
+  send({ method: 'notifications/cancelled', params: { requestId: 'a' } });
+  send({ id: 'b', method: 'ping' });
+  assert.ok(await until((m) => m.id === 'b'));
+  await sleep(300);
+  assert.ok(!got.some((m) => m.id === 'a'));
+  send({ id: 'c', method: 'tools/call', params: { name: 'mealkit_qa_tests', _meta: { progressToken: 'q' } } });
+  await until((m) => m.params?.progressToken === 'q');
+  child.kill('SIGTERM'); // the client ends it: the tests end too
+  assert.equal(await new Promise((done) => child.on('exit', done)), 0);
+});
+
 // Starts a copy of the server as a program and pings it
 function ping(script) {
   const r = spawnSync(process.execPath, [script], { input: '{"jsonrpc":"2.0","id":1,"method":"ping"}\n', encoding: 'utf8', timeout: 20000 });
@@ -509,6 +767,7 @@ test('starts from a folder with spaces, other letters and through a link', (t) =
   const pong = '{"jsonrpc":"2.0","id":1,"result":{}}';
   const folder = join(dir, 'my tools 도구 #1');
   mkdirSync(folder);
+  for (const f of ['process.mjs', 'picture.mjs', 'docs.mjs']) copyFileSync(fileURLToPath(new URL(`../${f}`, import.meta.url)), join(folder, f));
   const copy = join(folder, 'server.mjs');
   copyFileSync(fileURLToPath(new URL('../server.mjs', import.meta.url)), copy);
   assert.equal(ping(copy), pong);
@@ -525,6 +784,13 @@ test('the package starts, has its version and finds installed tools', (t) => {
   const stage = fileURLToPath(new URL('../scripts/stage.mjs', import.meta.url));
   assert.equal(spawnSync(process.execPath, [stage, folder], { encoding: 'utf8' }).status, 0);
   assert.equal(spawnSync(process.execPath, [stage, folder], { encoding: 'utf8' }).status, 1); // not over something else
+
+  assert.ok(existsSync(join(folder, 'process.mjs')));
+  const manual = madeUpDocs(join(user, 'made up'));
+  const other = join(user, 'with manual');
+  assert.equal(spawnSync(process.execPath, [stage, other, user], { encoding: 'utf8' }).status, 1); // no manual there
+  assert.equal(spawnSync(process.execPath, [stage, other, join(manual, 'docs')], { encoding: 'utf8' }).status, 0);
+  assert.ok(existsSync(join(other, 'docs', 'manual', 'rules.md')) && !existsSync(join(other, 'docs', 'README.md')));
 
   const manifest = Object.fromEntries(readFileSync(join(folder, 'mealkit-tool.txt'), 'utf8').split(/\r?\n/).filter((l) => /^[a-z]/.test(l)).map((l) => [l.split(' ')[0], l.slice(l.indexOf(' ') + 1)]));
   assert.equal(manifest.kind, 'mcp');
