@@ -2,7 +2,12 @@ name: CI
 
 on:
   push:
+    branches: [main] # a pull request's commits run once, through pull_request
   pull_request:
+
+concurrency: # a newer commit stops the run of the one before
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
