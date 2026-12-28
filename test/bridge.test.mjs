@@ -428,6 +428,41 @@ test('an editor or tool without --write is not started with it', async () => {
     rmSync(join(dir, 'mealkit.project'));
   }
 });
+test('uses and renames go to the first tool that has them, else to the editor', async () => {
+  const saved = runner.command, os = { win32: 'windows', darwin: 'macos' }[process.platform] || 'linux';
+  const editor = join(dir, 'engine', 'build', os, 'Editor', 'bin', 'MkEditor' + (process.platform === 'win32' ? '.exe' : ''));
+  mkdirSync(join(editor, '..'), { recursive: true });
+  writeFileSync(editor, '');
+  writeFileSync(join(dir, 'mealkit.project'), 'name one\nengine engine\n');
+  const runs = [];
+  let answer = { code: 0, output: '[INFO] log\nUSES ok models/a.glb: 1 use(s) in 1 file(s)' };
+  runner.command = async (file, args) => (runs.push(args), answer);
+  const text = async (name, args) => { const r = await callTool(name, args); return (r.isError ? 'error ' : '') + r.content[0].text; };
+  try {
+    assert.match(await text('mealkit_asset_uses', { asset: 'models\\a.glb' }), /^USES ok/);
+    assert.deepEqual(runs.at(-1), ['--uses', 'models/a.glb', '--project', dir]);
+    answer = { code: 0, output: 'RENAME preview a -> b' };
+    assert.match(await text('mealkit_asset_rename', { asset: 'a.png', to: 'b.png' }), /Nothing is written yet/);
+    assert.deepEqual(runs.at(-1), ['--rename-asset', 'a.png', '--to', 'b.png', '--dry-run', '--project', dir]);
+    assert.equal(await text('mealkit_asset_rename', { asset: 'a.png', to: 'b.png', anyway: true, write: true }), answer.output);
+    assert.deepEqual(runs.at(-1), ['--rename-asset', 'a.png', '--to', 'b.png', '--anyway', '--project', dir]);
+    await text('mealkit_asset_rename', { undo: true });
+    assert.deepEqual(runs.at(-1), ['--undo-rename', '--dry-run', '--project', dir]);
+    await text('mealkit_asset_rename', { undo: true, write: true });
+    assert.deepEqual(runs.at(-1), ['--undo-rename', '--project', dir]);
+    const before = runs.length;
+    for (const args of [{}, { asset: 'a.png' }, { undo: true, asset: 'a.png' }]) assert.match(await text('mealkit_asset_rename', args), /^error /);
+    assert.match(await text('mealkit_asset_uses', {}), /^error asset/);
+    assert.equal(runs.length, before);
+    answer = { code: 1, output: 'RENAME FAIL a: no' };
+    assert.equal(await text('mealkit_asset_rename', { asset: 'a.png', to: 'b.png' }), 'error RENAME FAIL a: no');
+    answer = { code: 1, output: 'Usage: MkEditor' };
+    assert.match(await text('mealkit_asset_uses', { asset: 'a.png' }), /^error nothing here can/);
+  } finally {
+    runner.command = saved;
+    rmSync(join(dir, 'mealkit.project'));
+  }
+});
 test('manager list and unknown effect', async () => {
   const runs = [];
   runner.run = async (name, args) => (runs.push([name, ...args]), { code: 0, output: 'engine: x' });

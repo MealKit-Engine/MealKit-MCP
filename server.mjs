@@ -278,6 +278,36 @@ async function undoAsset(a) {
   return output;
 }
 
+// --uses, --rename-asset and --undo-rename are the same in every tool (MealKit-Contract docs/CONTRACT.md "Asset references"): the first one here
+// that says it has them, else the editor
+runner.references = async (args) => {
+  const manifest = (exe) => assetText(join(dirname(exe), 'mealkit-tool.txt')) || '';
+  const exe = ['MkRender', 'MkUI', 'MkFx', 'MkAudio'].map((t) => findTool(t)).find((e) => e && /^references\s+1\s*$/m.test(manifest(e))) || findEditorProgram();
+  const r = exe && await runner.command(exe, [...args, '--project', projectDir], dirname(exe), 600000);
+  const at = r ? r.output.search(/^(USES|RENAME|UNDO) /m) : -1;
+  if (at < 0) throw new Error(`nothing here can find and rename assets yet: update MkRender, MkUI, MkFx or MkAudio with MkManager, or upgrade the engine${r ? `\n${r.output.slice(0, 500)}` : ''}`);
+  if (r.code !== 0) throw new Error(r.output.slice(at));
+  return r.output.slice(at);
+};
+
+const assetName = (name, value) => {
+  if (typeof value !== 'string' || !value) throw new Error(`${name}: a path relative to assets/, such as models/tree.glb`);
+  return slashes(value);
+};
+
+async function renameAsset(a) {
+  if (a.undo === true) {
+    if (a.asset !== undefined || a.to !== undefined) throw new Error('undo takes the newest rename back: leave asset and to out');
+    const output = await runner.references(['--undo-rename', ...(a.write === true ? [] : ['--dry-run'])]);
+    return a.write === true ? output : `${output}\nNothing is written yet. The same call with write: true does it.`;
+  }
+  const args = ['--rename-asset', assetName('asset', a.asset), '--to', assetName('to', a.to)];
+  if (a.anyway === true) args.push('--anyway');
+  if (a.write !== true) args.push('--dry-run');
+  const output = await runner.references(args);
+  return a.write === true ? output : `${output}\nNothing is written yet. The same call with write: true renames it.`;
+}
+
 // One check command (MkRender --check-scene / --check-terrain, MkFx --check) over one asset file, or every one of the project
 async function checkFiles(tool, flag, folder, wanted, file) {
   const assets = join(projectDir, 'assets');
@@ -563,6 +593,13 @@ export const tools = [
       write: { type: 'boolean', description: 'write it. Left out: only the preview' } }, editAsset),
   local('mealkit_asset_undo', 'Take back the last change mealkit_asset_edit wrote to a file (again: the one before, up to 20). Not when the file was changed by someone else since. A file the change made is removed.',
     { file: str('path relative to assets/'), preview: { type: 'boolean', description: 'only show what would change' } }, undoAsset),
+  local('mealkit_asset_uses', 'Every place in the project that names an asset (model, picture, sound, effect, screen, scene, any file under assets/, or a folder): file, line and what it says there. Scenes, prefabs, tables, screens, effects, sound events, cutscenes, feedback, code and exported models are looked at. Use it before deleting or changing an asset.',
+    { asset: str('path relative to assets/, e.g. models/tree.glb, or a folder') }, (a) => runner.references(['--uses', assetName('asset', a.asset)])),
+  local('mealkit_asset_rename', 'Rename or move an asset, or a folder of them, and change every place in the project that names it, all or nothing. Without write: true this is a PREVIEW that lists the places and writes nothing. WRITES project files with write: true; show the user the preview before, unless they asked for the change. undo: true takes the newest rename back (up to 20), also a preview without write. Unsaved work in an open editor or tool is not seen: ask the user to save first.',
+    { asset: str('path relative to assets/'), to: str('its new path relative to assets/, with the same extension'),
+      anyway: { type: 'boolean', description: 'rename although places stay that can\'t be changed here (exported models, files of modules), listed in the preview' },
+      undo: { type: 'boolean', description: 'instead of asset and to: take the newest rename back' },
+      write: { type: 'boolean', description: 'do it. Left out: only the preview' } }, renameAsset),
   local('mealkit_manager_list', 'Engines, projects and installed tools that MkManager knows.', {}, () => runTool('MkManager', ['--list'])),
   local('mealkit_releases', 'Engine releases in the release index (needs MEALKIT_RELEASE_INDEX). Installs nothing.', {},
     () => runTool('MkManager', ['--releases'])),
