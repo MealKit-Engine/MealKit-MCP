@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 // MealKit MCP bridge: a stdio MCP server (JSON-RPC 2.0, newline-delimited) that forwards tool calls to the running editor's live
 // service agent/ (docs/DECISIONS.md 2026-12-10). Reads, runs and sets tuning in memory (never saves). No dependencies (Node 18+).
+// Project files are changed only by the suite tools' --write, after their checks, and --undo-write takes it back (docs/DECISIONS.md 2026-12-25).
 // Check tools run the command lines of MkQA, MkRender, MkAudio, MkFx and MkManager (built or installed next to this folder, or under MEALKIT_TOOLS);
 // no editor needed.
 // Project folder: --project <dir> or MEALKIT_PROJECT. The editor writes <project>/build/live/editor-<pid>.json while it runs.
 import { execFile } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -144,6 +145,137 @@ function insideAssets(file) {
   const rel = relative(assets, path);
   if (rel.startsWith('..') || isAbsolute(rel)) throw new Error('file must be inside the project\'s assets folder');
   return path;
+}
+
+// ---------------------------------------------------------------- Project files: read here, written by the tool each kind belongs to
+
+const assetKinds = {
+  scenes: { ends: '.scene', tool: 'MkRender' }, prefabs: { ends: '.prefab', tool: 'MkRender' }, screens: { ends: '.ui', tool: 'MkUI' },
+  effects: { ends: '.fx', tool: 'MkFx' }, sounds: { ends: 'sounds.events', tool: 'MkAudio' }, tables: { ends: '.table', tool: 'MkEditor' },
+};
+const slashes = (path) => path.replaceAll('\\', '/');
+
+// file (under assets) as { file, path, tool }: only the kinds a tool writes
+function assetOf(file) {
+  if (typeof file !== 'string' || !file) throw new Error('give file, relative to assets/ (see mealkit_assets)');
+  const path = insideAssets(file);
+  const name = slashes(relative(join(projectDir, 'assets'), path));
+  const kind = Object.values(assetKinds).find((k) => name.endsWith(k.ends));
+  if (!kind) throw new Error(`${name}: these tools are for ${Object.values(assetKinds).map((k) => k.ends).join(', ')} files`);
+  return { file: name, path, tool: kind.tool };
+}
+
+// As the tools compare texts: \n line ends, no BOM. null: the file isn't there
+function assetText(path) {
+  return existsSync(path) ? readFileSync(path, 'utf8').replace(/^\uFEFF/, '').replaceAll('\r\n', '\n') : null;
+}
+const stamp = (text) => createHash('sha256').update(text).digest('hex').slice(0, 12);
+
+function listAssets(kind) {
+  if (kind !== undefined && !assetKinds[kind]) throw new Error(`kind: ${Object.keys(assetKinds).join(', ')}`);
+  const assets = join(projectDir, 'assets');
+  const ends = kind ? [assetKinds[kind].ends] : Object.values(assetKinds).map((k) => k.ends);
+  const files = filesUnder(assets, (n) => ends.some((e) => n.endsWith(e)));
+  return files.map((f) => `${slashes(relative(assets, f))} (${statSync(f).size} bytes)`).join('\n') || `none under ${assets}`;
+}
+
+const mostLines = 2000;
+function readAsset(a) {
+  const { file, path } = assetOf(a.file);
+  const text = assetText(path);
+  if (text === null) throw new Error(`no file assets/${file}`);
+  const lines = text.split('\n');
+  if (lines.at(-1) === '') lines.pop();
+  const whole = (v, name, or) => {
+    if (v === undefined) return or;
+    if (!Number.isInteger(v) || v < 1) throw new Error(`${name}: a whole number from 1`);
+    return v;
+  };
+  const from = whole(a.from, 'from', 1), count = Math.min(whole(a.lines, 'lines', mostLines), mostLines);
+  const shown = lines.slice(from - 1, from - 1 + count);
+  return `assets/${file}, base ${stamp(text)}, ${shown.length ? `lines ${from} to ${from + shown.length - 1}` : 'no lines'} of ${lines.length}\n${shown.join('\n')}`;
+}
+
+// The new text from edits, each on the text the one before left. An unclear place is an error, never a guess
+function applyEdits(text, edits) {
+  if (!Array.isArray(edits) || !edits.length) throw new Error('edits: a list of {old, new}');
+  edits.forEach((e, i) => {
+    const which = `edits[${i}]`;
+    if (typeof e?.old !== 'string' || !e.old || typeof e.new !== 'string') throw new Error(`${which}: give old (not empty) and new`);
+    const from = e.old.replaceAll('\r\n', '\n');
+    const parts = text.split(from);
+    if (parts.length === 1) throw new Error(`${which}: old isn't in the file`);
+    if (parts.length > 2 && e.all !== true) throw new Error(`${which}: old is there ${parts.length - 1} times: give more of the lines around it, or all`);
+    text = parts.join(e.new.replaceAll('\r\n', '\n'));
+  });
+  return text;
+}
+
+// The editor of the engine the project uses: its engine line, else the nearest engine above it, else the workspace's
+function findEditorProgram() {
+  const name = 'MkEditor' + (process.platform === 'win32' ? '.exe' : '');
+  const line = /^\s*engine\s+(.+?)\s*$/m.exec(assetText(join(projectDir, 'mealkit.project')) || '')?.[1];
+  const engines = [];
+  if (line) engines.push(resolve(projectDir, line));
+  else for (let up = projectDir; ; up = dirname(up)) {
+    engines.push(up);
+    if (up === dirname(up)) { engines.push(engineDir); break; }
+  }
+  return engines.map((e) => join(e, 'build', hostOs, 'Editor', 'bin', name)).find(existsSync) || null;
+}
+
+// Runs --write or --undo-write of the tool. One that is too old for them would open its window instead, so its manifest is asked first
+runner.write = async (tool, file, args) => {
+  if (tool === 'MkEditor') {
+    const exe = findEditorProgram();
+    if (!exe) throw new Error('no built MkEditor for this project (mealkit_build, or install the engine with MkManager)');
+    const r = await runner.command(exe, args, dirname(exe), 600000);
+    if (!/^WRITE /m.test(r.output)) throw new Error(`the editor of this project's engine can't write tables yet: upgrade the engine\n${r.output.slice(0, 500)}`);
+    return { code: r.code, output: r.output.slice(r.output.search(/^WRITE /m)) };
+  }
+  const exe = findTool(tool);
+  if (exe) {
+    const writes = /^writes\s+(.+)$/m.exec(assetText(join(dirname(exe), 'mealkit-tool.txt')) || '')?.[1].trim().split(/\s+/) || [];
+    if (!writes.some((e) => file.endsWith(e))) throw new Error(`this ${tool} can't write files from the command line yet: update it with MkManager`);
+  }
+  return runner.run(tool, args);
+};
+
+async function editAsset(a) {
+  const { file, path, tool } = assetOf(a.file);
+  if ((a.text === undefined) === (a.edits === undefined)) throw new Error('give edits, or text (the whole file)');
+  if (a.text !== undefined && typeof a.text !== 'string') throw new Error('text: the whole new file as text');
+  const before = assetText(path);
+  if (before === null && a.edits !== undefined) throw new Error(`no file assets/${file}: give text to make it`);
+  if (before !== null) {
+    if (a.base !== undefined && a.base !== stamp(before)) throw new Error(`assets/${file} was changed since base ${a.base}: read it again`);
+    if (a.text !== undefined && a.base === undefined) throw new Error(`assets/${file} is there already: give base, from mealkit_asset_read, to replace all of it`);
+  } else if (a.base !== undefined) throw new Error(`no file assets/${file} (anymore)`);
+  const next = a.edits !== undefined ? applyEdits(before, a.edits) : a.text.replaceAll('\r\n', '\n');
+
+  const temp = mkdtempSync(join(tmpdir(), 'mkmcp-write-'));
+  try {
+    const from = join(temp, 'new.txt'), base = join(temp, 'base.txt');
+    writeFileSync(from, next);
+    const args = ['--write', file, '--from', from, '--project', projectDir];
+    if (before !== null) {
+      writeFileSync(base, before);
+      args.push('--base', base);
+    }
+    if (a.write !== true) args.push('--dry-run');
+    const { code, output } = await runner.write(tool, file, args);
+    if (code !== 0) throw new Error(output || `${tool} exited with ${code}`);
+    return a.write === true ? `${output}\nbase ${stamp(next)}` : `${output}\nNothing is written yet. The same call with write: true writes it.`;
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+}
+
+async function undoAsset(a) {
+  const { file, tool } = assetOf(a.file);
+  const { code, output } = await runner.write(tool, file, ['--undo-write', file, '--project', projectDir, ...(a.preview === true ? ['--dry-run'] : [])]);
+  if (code !== 0) throw new Error(output || `${tool} exited with ${code}`);
+  return output;
 }
 
 // One check command (MkRender --check-scene / --check-terrain, MkFx --check) over one asset file, or every one of the project
@@ -408,7 +540,7 @@ export const tools = [
   local('mealkit_check_effects', 'Check that the project\'s .fx effect files read like the engine reads them (MkFx). No editor needed.',
     { file: str('one file relative to assets/ (default: every effect)') },
     (a) => checkFiles('MkFx', '--check', 'effects', (n) => n.endsWith('.fx'), a.file)),
-  local('mealkit_effects', 'The project\'s effects and their values (assets/effects/*.fx). Read only: the user edits them in MkFx.', {},
+  local('mealkit_effects', 'The project\'s effects and their values (assets/effects/*.fx). mealkit_asset_edit changes them.', {},
     async () => effects()),
   local('mealkit_effect_preview', 'Screenshot of one effect playing in MkFx, saved under <project>/build/agent/; returns the path. Needs a desktop session.',
     { effect: str('effect name (see mealkit_effects)'), frames: int('frames before the shot (default 30, max 600)') }, effectPreview),
@@ -419,6 +551,18 @@ export const tools = [
       shots_file: str('instead of scene: file of "name scene x y z yaw pitch [lighting]" lines, relative to the project') }, render),
   local('mealkit_bake_probes', 'Bake a scene\'s reflection probes with MkRender. WRITES assets/probes/*.mkprobe in the project: only when the user asks. Needs a desktop session.',
     { scene: str('scene relative to assets/') }, (a) => bakeProbes(a.scene)),
+  local('mealkit_assets', 'The project\'s text files that mealkit_asset_edit can change: scenes, prefabs, screens, effects, sounds (assets/sounds.events) and tables, with paths relative to assets/.',
+    { kind: { type: 'string', enum: Object.keys(assetKinds), description: 'only these' } }, async (a) => listAssets(a.kind)),
+  local('mealkit_asset_read', `Read one of the files of mealkit_assets, as it is saved (up to ${mostLines} lines at a time). The first line of the answer is not part of the file: it has the base that mealkit_asset_edit takes.`,
+    { file: str('path relative to assets/, e.g. scenes/arena.scene'), from: int('first line, from 1'), lines: int('how many lines') }, async (a) => readAsset(a)),
+  local('mealkit_asset_edit', 'Change a scene, prefab, screen, effect, sounds.events or table of the project, or make a new one. The tool the file belongs to (MkRender, MkUI, MkFx, MkAudio, MkEditor) checks the new text first; a mistake it brings in stops the change and is listed with its line. Without write: true this is a PREVIEW: it answers with the difference and warnings and writes nothing. WRITES the project file with write: true; show the user the preview before, unless they asked for the change. mealkit_asset_undo takes it back.',
+    { file: str('path relative to assets/'),
+      edits: { type: 'array', description: 'parts to replace, in order, each on the result of the one before',
+        items: { type: 'object', required: ['old', 'new'], properties: { old: str('text that is in the file exactly once, whole lines are safest'), new: str('what comes in its place'), all: { type: 'boolean', description: 'replace every place old is at' } } } },
+      text: str('instead of edits: the whole file. For one that is there already give base too'), base: str('base from mealkit_asset_read: if the file was changed since, nothing happens'),
+      write: { type: 'boolean', description: 'write it. Left out: only the preview' } }, editAsset),
+  local('mealkit_asset_undo', 'Take back the last change mealkit_asset_edit wrote to a file (again: the one before, up to 20). Not when the file was changed by someone else since. A file the change made is removed.',
+    { file: str('path relative to assets/'), preview: { type: 'boolean', description: 'only show what would change' } }, undoAsset),
   local('mealkit_manager_list', 'Engines, projects and installed tools that MkManager knows.', {}, () => runTool('MkManager', ['--list'])),
   local('mealkit_releases', 'Engine releases in the release index (needs MEALKIT_RELEASE_INDEX). Installs nothing.', {},
     () => runTool('MkManager', ['--releases'])),
