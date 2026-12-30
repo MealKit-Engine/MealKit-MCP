@@ -394,6 +394,13 @@ test('check tools run the suite command lines', async () => {
   await callTool('mealkit_check_scenes', { file: 'scenes/a.scene' });
   assert.deepEqual(runs.at(-1), ['MkRender', '--check-scene', join(dir, 'assets', 'scenes', 'a.scene')]);
 });
+test('the whole project is checked with MkQA, and its errors are the answer', async () => {
+  const runs = [];
+  runner.run = async (name, args) => (runs.push([name, ...args]), { code: 1, output: 'CHECK FAIL assets/a.fx\nCHECKED 1 file(s), 1 error(s), 0 warning(s)' });
+  const r = await callTool('mealkit_check_project', {});
+  assert.deepEqual(runs.at(-1), ['MkQA', '--check', '--project', dir]);
+  assert.match(r.content[0].text, /1 error/);
+});
 test('audio recordings asks MkAudio', async () => {
   const runs = [];
   runner.run = async (name, args) => (runs.push([name, ...args]), { code: 0, output: 'RECORDING missing en guard/hurt.wav' });
