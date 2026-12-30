@@ -496,7 +496,7 @@ async function qaTests(a) {
 // Every file of the project, each through the tool it belongs to
 async function checkProject(a) {
   const exe = findTool('MkQA');
-  if (exe && !/^checks\s+1\s*$/m.test(assetText(join(dirname(exe), 'mealkit-tool.txt')) || '')) throw new Error('this MkQA is too old for that: update it with MkManager (0.10 or newer)');
+  if (exe && !/^checks\s+1\s*$/m.test(assetText(join(dirname(exe), 'mealkit-tool.txt')) || '')) throw new Error('this MkQA is too old for that: update it with MkManager (0.11 or newer)');
   const { code, output } = await runner.run('MkQA', [a.all === true ? '--check-all' : '--check', ...qaProject()]);
   if (code !== 0 && !/^CHECKED /m.test(output)) throw new Error(output || `MkQA exited with ${code}`);
   return output;
