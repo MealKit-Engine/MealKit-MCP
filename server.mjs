@@ -493,6 +493,15 @@ async function qaTests(a) {
   return runTool('MkQA', args, { job: true, timeout: 2 * 3600000 }); // each test has its own limit
 }
 
+// Every file of the project, each through the tool it belongs to
+async function checkProject(a) {
+  const exe = findTool('MkQA');
+  if (exe && !/^checks\s+1\s*$/m.test(assetText(join(dirname(exe), 'mealkit-tool.txt')) || '')) throw new Error('this MkQA is too old for that: update it with MkManager (0.11 or newer)');
+  const { code, output } = await runner.run('MkQA', [a.all === true ? '--check-all' : '--check', ...qaProject()]);
+  if (code !== 0 && !/^CHECKED /m.test(output)) throw new Error(output || `MkQA exited with ${code}`);
+  return output;
+}
+
 // One report: what MkQA says about it, the end of its log and its screenshot
 async function qaReport(a) {
   const folder = join(projectDir, 'build', 'agent', 'qa', safeName(a.report, 'report'));
@@ -750,6 +759,8 @@ export const tools = [
       jitter: some('number', 'mp_test with these jitters in ms'), loss: some('number', 'mp_test with these packet losses in %, e.g. [0, 3]'),
       random: int('also this many runs with random input: finds crashes and ticks that don\'t come out the same twice'), players: int('players of a random run (default 1)'), seed: int('seed of the first random run'), scene: str('scene of the random runs'),
       ticks: int('length of mp_test (default 900) and of the random runs (default 1800)'), repeat: int('run each this often and compare the runs'), retry: int('more tries for a failed test: one that then passes is flaky') }, qaTests),
+  local(reads, 'mealkit_check_project', 'Check every file of the project at once (scenes, screens, effects, sounds, tables, tests, recordings), each with the tool it belongs to (MkQA). Lists the errors and warnings. Use it after changing files. No editor needed.',
+    { all: { type: 'boolean', description: 'also name the files that are fine' } }, checkProject),
   local(reads, 'mealkit_check_scenes', 'Check that .scene files read and write back the same (MkRender). No editor needed.',
     { file: str('one file relative to assets/ (default: every scene)') },
     (a) => checkFiles('MkRender', '--check-scene', 'scenes', (n) => n.endsWith('.scene'), a.file)),
