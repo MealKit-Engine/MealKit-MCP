@@ -17,7 +17,7 @@ Project files, no editor needed: `mealkit_assets` (the scenes, prefabs, screens,
 
 Assets by path, no editor needed: `mealkit_asset_uses` lists every place that names an asset, `mealkit_asset_rename` renames or moves it (or a folder) and changes all these places, `undo: true` takes the newest rename back. Without `write: true` it is a preview. They run whichever of MkRender 0.30, MkUI 0.33, MkFx 0.10 and MkAudio 0.22 is there, or the MkEditor of engine 0.9.71 (MealKit-Contract `docs/CONTRACT.md` "Asset references").
 
-Manual, nothing needed: `mealkit_docs_search` looks for words in the MealKit manual and in the engine's code index (the `API.txt` files: every public declaration with its header), `mealkit_docs_read` reads a page or one section of it. The same pages are MCP resources, `mealkit://manual/<path>` and `mealkit://api/<name>`. The manual is the first of `$MEALKIT_DOCS`, `<workspace>/MealKit-Docs`, `../MealKit-Docs` and `docs/` in this folder (a download has it there); the code index is that of the project's engine.
+Manual, nothing needed: `mealkit_docs_search` looks for words in the MealKit Engine manual and in the engine's code index (the `API.txt` files: every public declaration with its header), `mealkit_docs_read` reads a page or one section of it. The same pages are MCP resources, `mealkit://manual/<path>` and `mealkit://api/<name>`. The manual is the first of `$MEALKIT_DOCS`, `<workspace>/MealKit-Docs`, `../MealKit-Docs` and `docs/` in this folder (a download has it there); the code index is that of the project's engine.
 
 Tests and reports, no editor needed (MkQA 0.9):
 
