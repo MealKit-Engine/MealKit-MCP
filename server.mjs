@@ -341,6 +341,111 @@ async function renameAsset(a) {
   return a.write === true ? output : `${output}\nNothing is written yet. The same call with write: true renames it.`;
 }
 
+// Drafts of the game's text in other languages: the engine's tools/translate.ps1 says what needs one, checks and writes it (a reviewed line
+// is never overwritten). Nothing is sent anywhere: the agent that calls these is the translator
+async function translate(command, args = []) {
+  const script = [...engineFolders(), engineDir].map((e) => join(e, 'tools', 'translate.ps1')).find(existsSync);
+  if (!script) throw new Error('the engine of this project has no tools/translate.ps1: upgrade the engine');
+  const windows = process.platform === 'win32';
+  const r = await runner.command(windows ? 'powershell' : 'pwsh',
+    ['-NoProfile', ...(windows ? ['-ExecutionPolicy', 'Bypass'] : []), '-File', script, command, '-Project', projectDir, ...args], projectDir, 600000);
+  if (r.code !== 0 && !(command === 'write' && r.code === 1)) throw new Error(r.output || `translate.ps1 exited with ${r.code}`);
+  return r.output;
+}
+const translationJson = (output) => JSON.parse(output.slice(output.indexOf('{'), output.lastIndexOf('}') + 1));
+const languageCode = (value) => {
+  if (!/^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$/.test(value)) throw new Error('language: a code such as ja, zh-Hans or pt-BR');
+  return value;
+};
+
+async function translationStatus(a) {
+  return translate('status', a.languages ? ['-Languages', a.languages] : []);
+}
+
+async function translationTodo(a) {
+  const language = languageCode(a.language);
+  const todo = translationJson(await translate('todo', ['-Language', language]));
+  const most = Math.min(Math.max(a.limit ?? 100, 1), 500);
+  const more = todo.items.length - most;
+  todo.items = todo.items.slice(0, most);
+  return JSON.stringify(todo, null, 1) + (more > 0 ? `
+${more} more line(s): write these, then ask again.` : '');
+}
+
+// What the screens do with the new text, when MkUI is here: the lines of --layout-check about texts that don't fit
+async function textsThatDontFit(language) {
+  if (!findTool('MkUI')) return 'Whether the text fits the screens wasn\'t checked (MkUI isn\'t installed).';
+  const { output } = await runner.run('MkUI', ['--layout-check', '--game-lang', language, '--project', projectDir]);
+  const found = [];
+  let screen = '';
+  for (const line of output.split(/\r?\n/)) {
+    screen = /^LAYOUT (?:ok|FAIL) (.+?): \d+ view/.exec(line)?.[1] ?? screen;
+    if (/: (the text is cut|runs over the edge of the screen)/.test(line)) found.push(`${screen} ${line.trim()}`);
+  }
+  if (found.length) return `Text that doesn't fit (shorten it and write again):\n${found.join('\n')}`;
+  return /^LAYOUT (PASS|FAIL)/m.test(output) ? 'MkUI found no cut text on the screens.' : `MkUI couldn't check the screens: ${output.slice(0, 300)}`;
+}
+
+// Undo of mealkit_translation_write, newest first: what the two files of the language were before, kept under build/
+const translationFiles = (language) => [join('assets', 'strings', `${language}.txt`), join('art', 'translations', `${language}.txt`)];
+const undoFile = (language) => join(projectDir, 'build', 'agent', `translation-undo-${language}.json`);
+const readOrNull = (path) => (existsSync(path) ? readFileSync(path, 'utf8') : null);
+const undoStack = (language) => JSON.parse(readOrNull(undoFile(language)) || '[]');
+function saveUndoStack(language, stack) {
+  mkdirSync(dirname(undoFile(language)), { recursive: true });
+  writeFileSync(undoFile(language), JSON.stringify(stack.slice(-20)));
+}
+
+function undoTranslation(language, write) {
+  const stack = undoStack(language);
+  const last = stack.pop();
+  if (!last) throw new Error(`no translation write of ${language} to take back`);
+  const changed = translationFiles(language).filter((f, i) => readOrNull(join(projectDir, f)) !== last.after[i]);
+  if (changed.length) throw new Error(`${changed.join(', ')}: changed since that write (edited or reviewed), so it stays as it is`);
+  if (!write) return `takes the last write of ${language} back (${translationFiles(language).join(', ')}). The same call with write: true does it.`;
+  for (const [i, f] of translationFiles(language).entries()) {
+    const path = join(projectDir, f);
+    if (last.before[i] === null) rmSync(path, { force: true });
+    else writeFileSync(path, last.before[i]);
+  }
+  saveUndoStack(language, stack);
+  return `the last write of ${language} is taken back`;
+}
+
+async function translationWrite(a) {
+  const language = languageCode(a.language);
+  if (a.undo === true) {
+    if (a.lines !== undefined) throw new Error('undo takes the newest write back: leave lines out');
+    return changing(a.write === true, async () => undoTranslation(language, a.write === true));
+  }
+  if (!a.lines || !Object.keys(a.lines).length) throw new Error('lines: {"key": "translated text", ...}, the keys of mealkit_translation_todo');
+  return changing(a.write === true, async () => {
+    const temp = mkdtempSync(join(tmpdir(), 'mkmcp-translate-'));
+    try {
+      const from = join(temp, 'lines.json');
+      writeFileSync(from, JSON.stringify(a.lines));
+      const read = () => translationFiles(language).map((f) => readOrNull(join(projectDir, f)));
+      const before = read();
+      const r = translationJson(await translate('write', ['-Language', language, '-From', from, '-Json', ...(a.write === true ? [] : ['-DryRun'])]));
+      const named = (list) => list.map((e) => `  ${e.key}: ${e.message}`).join('\n');
+      const out = [`${language}: ${r.written.length} line(s) ${a.write === true ? 'written as drafts' : 'would be written as drafts'}`];
+      if (r.suggested.length) out.push(`${r.suggested.length} reviewed line(s) keep their text, the new one is their suggestion: ${r.suggested.join(', ')}`);
+      if (r.refused.length) out.push(`refused:\n${named(r.refused)}`);
+      if (r.warnings.length) out.push(`warnings:\n${named(r.warnings)}`);
+      if (a.write !== true) out.push('Nothing is written yet. The same call with write: true writes it.');
+      else {
+        const after = read();
+        if (after.some((t, i) => t !== before[i])) saveUndoStack(language, [...undoStack(language), { before, after }]);
+        if (r.written.length) out.push(await textsThatDontFit(language));
+        out.push('A person reviews the drafts and marks them (tools/translate.ps1 approve), or edits them by hand.');
+      }
+      return out.join('\n');
+    } finally {
+      rmSync(temp, { recursive: true, force: true });
+    }
+  });
+}
+
 // One check command (MkRender --check-scene / --check-terrain, MkFx --check) over one asset file, or every one of the project
 async function checkFiles(tool, flag, folder, wanted, file) {
   const assets = join(projectDir, 'assets');
@@ -793,6 +898,13 @@ export const tools = [
       write: { type: 'boolean', description: 'write it. Left out: only the preview' } }, editAsset),
   local(changes, 'mealkit_asset_undo', 'Take back the last change mealkit_asset_edit wrote to a file (again: the one before, up to 20). Not when the file was changed by someone else since. A file the change made is removed.',
     { 'file!': str('path relative to assets/, or tests/<name>.scenario'), preview: { type: 'boolean', description: 'only show what would change' } }, undoAsset),
+  local(reads, 'mealkit_translation_status', 'The game\'s text in other languages (assets/strings/<language>.txt): per language how many lines are new, changed, drafts to review or reviewed, and mistakes in them (placeholders, tags, characters no font has). No editor needed.',
+    { languages: str('comma-separated codes, or "all" for en, ko, ja, zh-Hans, zh-Hant, es, fr, de, pt-BR (default: those with a file)') }, translationStatus),
+  local(reads, 'mealkit_translation_todo', 'The game text lines of one language that want a first draft: new lines, drafts whose source changed, and reviewed lines whose source changed. With the source text and the comment above it. Translate them and give them to mealkit_translation_write.',
+    { 'language!': str('e.g. ja, zh-Hans, pt-BR'), limit: int('most lines to answer with (default 100, most 500)') }, translationTodo),
+  local(changes, 'mealkit_translation_write', 'Write translations of game text as DRAFTS a person reviews. Keep {placeholders} and <1>tags</1> as in the source. A line a person wrote or reviewed is never overwritten: the text is kept beside it as a suggestion. Lines with a mistake are refused, with the reason. Without write: true this is a PREVIEW. WRITES assets/strings/<language>.txt and art/translations/<language>.txt with write: true, then lists text that no longer fits its screen (MkUI). undo: true takes the newest write back.',
+    { 'language!': str('e.g. ja, zh-Hans, pt-BR'), lines: { type: 'object', description: '{"key": "translated text"}', additionalProperties: { type: 'string' } },
+      write: { type: 'boolean', description: 'write it. Left out: only the preview' }, undo: { type: 'boolean', description: 'take the newest write of this language back' } }, translationWrite),
   local(reads, 'mealkit_asset_uses', 'Every place in the project that names an asset (model, picture, sound, effect, screen, scene, any file under assets/, or a folder): file, line and what it says there. Scenes, prefabs, tables, screens, effects, sound events, cutscenes, feedback, code and exported models are looked at. Use it before deleting or changing an asset.',
     { 'asset!': str('path relative to assets/, e.g. models/tree.glb, or a folder') }, (a) => runner.references(['--uses', assetName('asset', a.asset)])),
   local(changes, 'mealkit_asset_rename', 'Rename or move an asset, or a folder of them, and change every place in the project that names it, all or nothing. Without write: true this is a PREVIEW that lists the places and writes nothing. WRITES project files with write: true; show the user the preview before, unless they asked for the change. undo: true takes the newest rename back (up to 20), also a preview without write. Unsaved work in an open editor or tool is not seen: ask the user to save first.',
@@ -850,7 +962,7 @@ const openedVersions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const versions = ['2026-07-28', ...openedVersions];
 const metaKey = (name) => `io.modelcontextprotocol/${name}`;
 const rpcError = (code, message, data) => Object.assign(new Error(message), { code, data });
-const instructions = 'Tools for the user\'s MealKit game project. Look names and formats up with mealkit_docs_search before writing game code or project files. Change project files with mealkit_asset_edit where it can (a preview first, then write: true) and check the result: mealkit_render, mealkit_capture and mealkit_effect_preview answer with pictures, mealkit_qa_tests runs the tests.';
+const instructions = 'Tools for the user\'s MealKit game project. Look names and formats up with mealkit_docs_search before writing game code or project files. Change project files with mealkit_asset_edit where it can (a preview first, then write: true) and check the result: mealkit_render, mealkit_capture and mealkit_effect_preview answer with pictures, mealkit_qa_tests runs the tests. New or changed game text gets translation drafts with mealkit_translation_todo and mealkit_translation_write.';
 
 async function callOf(params, { signal, notify } = {}) {
   const t = tools.find((x) => x.name === params?.name);
