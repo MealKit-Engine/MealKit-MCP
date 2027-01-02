@@ -820,3 +820,39 @@ test('the package starts, has its version and finds installed tools', (t) => {
   const manager = put('manager', exe('MkManager'));
   assert.equal(findTool('MkManager', root), manager);
 });
+
+test('translation drafts go through the engine\'s script, with preview and undo', async () => {
+  const saved = runner.command, project = readFileSync(join(dir, 'mealkit.project'), { encoding: 'utf8', flag: 'a+' });
+  const engine = join(dir, 'tr-engine'), strings = join(dir, 'assets', 'strings', 'ja.txt');
+  mkdirSync(join(engine, 'tools'), { recursive: true });
+  writeFileSync(join(engine, 'tools', 'translate.ps1'), '');
+  writeFileSync(join(dir, 'mealkit.project'), 'name one\nengine tr-engine\n');
+  const runs = [];
+  runner.command = async (file, args) => { // stands for the script: writes the file unless -DryRun
+    runs.push(args);
+    if (args.includes('todo')) return { code: 0, output: JSON.stringify({ language: 'ja', items: [{ key: 'a' }, { key: 'b' }] }) };
+    if (!args.includes('-DryRun')) {
+      mkdirSync(join(strings, '..'), { recursive: true });
+      writeFileSync(strings, 'a = x\n');
+    }
+    return { code: 1, output: JSON.stringify({ written: ['a'], suggested: [], refused: [{ key: 'b', message: 'no' }], warnings: [] }) };
+  };
+  const text = async (name, args) => { const r = await callTool(name, args); return (r.isError ? 'error ' : '') + r.content[0].text; };
+  try {
+    assert.match(await text('mealkit_translation_todo', { language: 'ja', limit: 1 }), /1 more line/);
+    assert.match(await text('mealkit_translation_write', { language: 'ja', lines: { a: 'x' } }), /would be written[\s\S]*b: no[\s\S]*Nothing is written yet/);
+    assert.ok(runs.at(-1).includes('-DryRun') && !existsSync(strings));
+    assert.match(await text('mealkit_translation_write', { language: 'ja', lines: { a: 'x' }, write: true }), /1 line\(s\) written as drafts/);
+    assert.match(await text('mealkit_translation_write', { language: 'ja', undo: true }), /takes the last write/);
+    assert.ok(existsSync(strings));
+    writeFileSync(strings, 'a = edited\n');
+    assert.match(await text('mealkit_translation_write', { language: 'ja', undo: true, write: true }), /^error .*changed since/);
+    writeFileSync(strings, 'a = x\n');
+    assert.match(await text('mealkit_translation_write', { language: 'ja', undo: true, write: true }), /taken back/);
+    assert.ok(!existsSync(strings));
+    assert.match(await text('mealkit_translation_write', { language: '../x', lines: { a: 'x' } }), /^error /);
+  } finally {
+    runner.command = saved;
+    writeFileSync(join(dir, 'mealkit.project'), project);
+  }
+});
